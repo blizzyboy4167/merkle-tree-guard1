@@ -222,3 +222,126 @@ void merkle_free(MerkleTree *tree)
     free(tree->flags);
     free(tree);
 }
+
+/* Recompute only the nodes on the path from leaf idx up to the root:
+ * one leaf hash plus one internal hash per level, O(log n) hashes total.
+ * Promoted nodes on the path are copied, not hashed. */
+int merkle_update(MerkleTree *tree, size_t idx, const uint8_t *data, size_t len)
+{
+    size_t level = 0;
+
+    if (tree == NULL || (data == NULL && len > 0) || idx >= tree->leaf_count) {
+        return -1;
+    }
+
+    leaf_hash(data, len, &tree->levels[0][idx]);
+    tree->flags[idx] = 0;
+
+    while (level + 1 < tree->level_count) {
+        size_t s = tree->level_sizes[level];
+        size_t p = idx / 2;
+        size_t off_next = level_offset(tree, level + 1);
+
+        if (idx == s - 1 && s % 2 == 1) {
+            /* Unmatched last node: promoted unchanged, no hash. */
+            tree->levels[level + 1][p] = tree->levels[level][idx];
+            tree->flags[off_next + p] = 1;
+        } else if (idx % 2 == 0) {
+            internal_hash(&tree->levels[level][idx], &tree->levels[level][idx + 1],
+                          &tree->levels[level + 1][p]);
+            tree->flags[off_next + p] = 0;
+        } else {
+            internal_hash(&tree->levels[level][idx - 1], &tree->levels[level][idx],
+                          &tree->levels[level + 1][p]);
+            tree->flags[off_next + p] = 0;
+        }
+        idx = p;
+        level++;
+    }
+    return 0;
+}
+
+/* Inclusion proof for leaf idx: one step per level where the node had a
+ * sibling, leaf to root. Promoted levels add no step. O(log n) steps. */
+MerkleProof *merkle_proof(const MerkleTree *tree, size_t idx)
+{
+    MerkleProof *p;
+    size_t level = 0;
+    size_t i;
+
+    if (tree == NULL || idx >= tree->leaf_count || tree->level_count == 0) {
+        return NULL;
+    }
+
+    p = malloc(sizeof(*p));
+    if (p == NULL) {
+        return NULL;
+    }
+    p->len = 0;
+    p->steps = NULL;
+
+    if (tree->level_count > 1) {
+        /* At most one step per level below the root. */
+        p->steps = calloc(tree->level_count - 1, sizeof(ProofStep));
+        if (p->steps == NULL) {
+            free(p);
+            return NULL;
+        }
+    }
+
+    i = idx;
+    while (level + 1 < tree->level_count) {
+        size_t s = tree->level_sizes[level];
+        if (i == s - 1 && s % 2 == 1) {
+            /* Node was promoted at this level: no step. */
+        } else if (i % 2 == 0) {
+            p->steps[p->len].sibling = tree->levels[level][i + 1];
+            p->steps[p->len].sibling_is_left = 0; /* h || sibling */
+            p->len++;
+        } else {
+            p->steps[p->len].sibling = tree->levels[level][i - 1];
+            p->steps[p->len].sibling_is_left = 1; /* sibling || h */
+            p->len++;
+        }
+        i /= 2;
+        level++;
+    }
+    return p;
+}
+
+void merkle_proof_free(MerkleProof *proof)
+{
+    if (proof == NULL) {
+        return;
+    }
+    free(proof->steps);
+    free(proof);
+}
+
+/* Verify an inclusion proof against a root. Replays the steps leaf to
+ * root: O(len) hashes. Returns 1 valid, 0 invalid (or bad arguments). */
+int merkle_verify(const Hash *root, const uint8_t *data, size_t len,
+                  const MerkleProof *proof)
+{
+    Hash h;
+    size_t i;
+
+    if (root == NULL || proof == NULL || (data == NULL && len > 0)) {
+        return 0;
+    }
+    if (proof->len > 0 && proof->steps == NULL) {
+        return 0;
+    }
+
+    leaf_hash(data, len, &h);
+    for (i = 0; i < proof->len; i++) {
+        Hash next;
+        if (proof->steps[i].sibling_is_left) {
+            internal_hash(&proof->steps[i].sibling, &h, &next);
+        } else {
+            internal_hash(&h, &proof->steps[i].sibling, &next);
+        }
+        h = next;
+    }
+    return memcmp(h.b, root->b, 32) == 0;
+}

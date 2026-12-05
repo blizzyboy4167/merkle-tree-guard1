@@ -27,6 +27,20 @@ typedef struct { size_t len; ProofStep *steps; } MerkleProof;
 MerkleTree *merkle_build(const uint8_t *const *leaves, const size_t *lens, size_t n);
 
 int    merkle_root(const MerkleTree *tree, Hash *out);
+
+/* Recompute the path from leaf idx to the root for new data.
+ * Returns 0 on success, nonzero on failure. */
+int merkle_update(MerkleTree *tree, size_t idx, const uint8_t *data, size_t len);
+
+/* Inclusion proof for leaf idx (steps leaf to root; promoted levels add
+ * no step). Returns NULL on failure or invalid index. */
+MerkleProof *merkle_proof(const MerkleTree *tree, size_t idx);
+
+/* Returns 1 if the proof proves that SHA-256(0x00 || data) is in the tree
+ * with the given root, 0 otherwise (or on invalid arguments). */
+int merkle_verify(const Hash *root, const uint8_t *data, size_t len,
+                  const MerkleProof *proof);
+
 size_t merkle_leaf_count(const MerkleTree *tree);
 size_t merkle_level_count(const MerkleTree *tree);
 size_t merkle_level_size(const MerkleTree *tree, size_t level);
@@ -38,6 +52,7 @@ const Hash *merkle_node(const MerkleTree *tree, size_t level, size_t idx);
  * -1 on invalid arguments. */
 int merkle_node_promoted(const MerkleTree *tree, size_t level, size_t idx);
 
+void merkle_proof_free(MerkleProof *proof);
 void merkle_free(MerkleTree *tree);
 
 #endif /* MTGUARD_MERKLE_H */

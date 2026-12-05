@@ -195,6 +195,153 @@ int main(void)
         check(1, "free(NULL) is safe");
     }
 
+    /* --- merkle_update: result equals a full rebuild --- */
+    {
+        enum { N = 6 };
+        uint8_t data6[N][2];
+        const uint8_t *ptrs6[N];
+        size_t lens6[N];
+        size_t idx;
+        for (idx = 0; idx < N; idx++) {
+            data6[idx][0] = (uint8_t)('M');
+            data6[idx][1] = (uint8_t)('0' + idx);
+            ptrs6[idx] = data6[idx];
+            lens6[idx] = 2;
+        }
+
+        /* Try updating each leaf; every update must match a rebuild. */
+        for (idx = 0; idx < N; idx++) {
+            char name[64];
+            MerkleTree *t = merkle_build(ptrs6, lens6, N);
+            MerkleTree *r;
+            int same = 1;
+            size_t l, j;
+            snprintf(name, sizeof(name), "update leaf %zu equals rebuild", idx);
+            if (t == NULL) {
+                check(0, name);
+                continue;
+            }
+            data6[idx][0] = (uint8_t)('X');
+            if (merkle_update(t, idx, data6[idx], 2) != 0) {
+                same = 0;
+            }
+            r = merkle_build(ptrs6, lens6, N);
+            if (r == NULL) {
+                same = 0;
+            } else {
+                if (merkle_level_count(t) != merkle_level_count(r)) {
+                    same = 0;
+                } else {
+                    for (l = 0; l < merkle_level_count(t) && same; l++) {
+                        if (merkle_level_size(t, l) != merkle_level_size(r, l)) {
+                            same = 0;
+                            break;
+                        }
+                        for (j = 0; j < merkle_level_size(t, l); j++) {
+                            if (!hash_eq(merkle_node(t, l, j), merkle_node(r, l, j)) ||
+                                merkle_node_promoted(t, l, j) !=
+                                    merkle_node_promoted(r, l, j)) {
+                                same = 0;
+                                break;
+                            }
+                        }
+                    }
+                }
+                merkle_free(r);
+            }
+            check(same, name);
+            merkle_free(t);
+        }
+    }
+
+    /* --- proofs: every leaf verifies for n = 1..9; tampered data and
+     *     wrong index fail --- */
+    {
+        size_t n;
+        for (n = 1; n <= 9; n++) {
+            uint8_t data[9][2];
+            const uint8_t *ptrs[9];
+            size_t lens[9];
+            size_t i;
+            MerkleTree *t;
+            Hash root;
+            char name[64];
+            for (i = 0; i < n; i++) {
+                data[i][0] = (uint8_t)('P');
+                data[i][1] = (uint8_t)('0' + i);
+                ptrs[i] = data[i];
+                lens[i] = 2;
+            }
+            t = merkle_build(ptrs, lens, n);
+            snprintf(name, sizeof(name), "n=%zu build for proofs", n);
+            check(t != NULL && merkle_root(t, &root) == 0, name);
+            if (t == NULL) {
+                continue;
+            }
+
+            for (i = 0; i < n; i++) {
+                MerkleProof *p = merkle_proof(t, i);
+                snprintf(name, sizeof(name), "n=%zu proof for leaf %zu", n, i);
+                if (p == NULL) {
+                    check(0, name);
+                    continue;
+                }
+                snprintf(name, sizeof(name), "n=%zu leaf %zu proof valid", n, i);
+                check(merkle_verify(&root, data[i], 2, p) == 1, name);
+
+                /* Wrong index: verify leaf i's proof against another leaf's
+                 * data (all leaf data distinct, so it must fail). */
+                if (n > 1) {
+                    size_t j = (i + 1) % n;
+                    snprintf(name, sizeof(name), "n=%zu leaf %zu proof fails for leaf %zu data",
+                             n, i, j);
+                    check(merkle_verify(&root, data[j], 2, p) == 0, name);
+                }
+
+                /* Tampered data: one flipped byte must fail. */
+                {
+                    uint8_t bad[2];
+                    bad[0] = data[i][0];
+                    bad[1] = (uint8_t)(data[i][1] ^ 0x01);
+                    snprintf(name, sizeof(name), "n=%zu leaf %zu proof fails for tampered data",
+                             n, i);
+                    check(merkle_verify(&root, bad, 2, p) == 0, name);
+                }
+
+                merkle_proof_free(p);
+            }
+
+            /* Promoted-path step counts, n = 9 (sizes 9,5,3,2,1):
+             * leaf 0 pairs at every level below the root -> 4 steps. */
+            if (n == 9) {
+                MerkleProof *p = merkle_proof(t, 0);
+                snprintf(name, sizeof(name), "n=9 leaf 0 proof has 4 steps");
+                check(p != NULL && p->len == 4, name);
+                merkle_proof_free(p);
+            }
+            /* leaf 8 is the unmatched last node at levels 0,1,2 (promoted,
+             * no step) and pairs only at level 3 -> 1 step. */
+            if (n == 9) {
+                MerkleProof *p = merkle_proof(t, 8);
+                snprintf(name, sizeof(name), "n=9 leaf 8 proof has 1 step (promotions skipped)");
+                check(p != NULL && p->len == 1, name);
+                merkle_proof_free(p);
+            }
+
+            /* Proof for an out-of-range index fails. */
+            snprintf(name, sizeof(name), "n=%zu proof rejects bad index", n);
+            check(merkle_proof(t, n) == NULL, name);
+
+            merkle_free(t);
+        }
+    }
+
+    /* --- verify: bad arguments --- */
+    {
+        uint8_t d = 'q';
+        check(merkle_verify(NULL, &d, 1, NULL) == 0, "verify rejects NULL root");
+    }
+
     if (failures > 0) {
         printf("%d test(s) FAILED\n", failures);
         return 1;
