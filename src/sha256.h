@@ -4,6 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* A 256-bit digest. */
+typedef struct { uint8_t b[32]; } Hash;
+
 /* Incremental SHA-256 context (FIPS 180-4). */
 typedef struct {
     uint32_t state[8];      /* intermediate hash (working registers) */

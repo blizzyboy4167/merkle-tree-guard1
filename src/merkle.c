@@ -1,0 +1,224 @@
+/* Merkle tree: build, root, accessors.
+ *
+ * Hash rules (CONTRACT.md):
+ *   leaf hash     = SHA-256(0x00 || data)
+ *   internal hash = SHA-256(0x01 || left || right)
+ *   an unmatched last node at an odd-width level is promoted unchanged
+ *   empty tree: root = SHA-256 of the empty string (stored as one level)
+ *
+ * Level 0 holds the leaves; the root is the single node of the top level.
+ * Parent of node i at level L is node floor(i/2) at level L+1.
+ *
+ * Time complexity: build is O(n) hashes over n leaves (each level halves
+ * the node count, and promoted nodes cost no hash); root and accessors
+ * are O(1); free is O(total nodes).
+ */
+
+#include "merkle.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+struct MerkleTree {
+    size_t leaf_count;
+    size_t level_count;
+    size_t *level_sizes;   /* level_sizes[l] = number of nodes at level l */
+    Hash **levels;         /* levels[l] = array of level_sizes[l] hashes  */
+    unsigned char *flags;  /* flat array mirroring levels: 1 = promoted   */
+};
+
+/* Number of levels for n leaves: 1 level while n <= 1, then repeatedly
+ * ceil(k/2) until reaching 1. */
+static size_t count_levels(size_t n)
+{
+    size_t count = 1;
+    size_t s = n;
+    while (s > 1) {
+        s = (s + 1) / 2;
+        count++;
+    }
+    return count;
+}
+
+/* Offset of level l in the flat flags array. */
+static size_t level_offset(const MerkleTree *t, size_t level)
+{
+    size_t off = 0;
+    size_t l;
+    for (l = 0; l < level; l++) {
+        off += t->level_sizes[l];
+    }
+    return off;
+}
+
+/* Hash one leaf: SHA-256(0x00 || data). */
+static void leaf_hash(const uint8_t *data, size_t len, Hash *out)
+{
+    Sha256Ctx ctx;
+    uint8_t prefix = 0x00;
+    sha256_init(&ctx);
+    sha256_update(&ctx, &prefix, 1);
+    sha256_update(&ctx, data, len);
+    sha256_final(&ctx, out->b);
+}
+
+/* Hash two children: SHA-256(0x01 || left || right). */
+static void internal_hash(const Hash *left, const Hash *right, Hash *out)
+{
+    uint8_t buf[65];
+    buf[0] = 0x01;
+    memcpy(buf + 1, left->b, 32);
+    memcpy(buf + 33, right->b, 32);
+    sha256(buf, sizeof(buf), out->b);
+}
+
+MerkleTree *merkle_build(const uint8_t *const *leaves, const size_t *lens, size_t n)
+{
+    MerkleTree *t;
+    size_t l, i;
+
+    if (n > 0 && (leaves == NULL || lens == NULL)) {
+        return NULL;
+    }
+
+    t = calloc(1, sizeof(*t));
+    if (t == NULL) {
+        return NULL;
+    }
+    t->leaf_count = n;
+    t->level_count = count_levels(n);
+    if (n == 0) {
+        /* Empty tree: a single level holding SHA-256 of the empty string. */
+        t->level_count = 1;
+    }
+
+    t->level_sizes = calloc(t->level_count, sizeof(size_t));
+    t->levels = calloc(t->level_count, sizeof(Hash *));
+    if (t->level_sizes == NULL || t->levels == NULL) {
+        merkle_free(t);
+        return NULL;
+    }
+
+    t->level_sizes[0] = (n == 0) ? 1 : n;
+    for (l = 1; l < t->level_count; l++) {
+        t->level_sizes[l] = (t->level_sizes[l - 1] + 1) / 2;
+    }
+
+    {
+        size_t total = 0;
+        for (l = 0; l < t->level_count; l++) {
+            total += t->level_sizes[l];
+        }
+        t->flags = calloc(total, sizeof(unsigned char));
+        if (t->flags == NULL) {
+            merkle_free(t);
+            return NULL;
+        }
+    }
+
+    /* Allocate one array per level. */
+    for (l = 0; l < t->level_count; l++) {
+        t->levels[l] = calloc(t->level_sizes[l], sizeof(Hash));
+        if (t->levels[l] == NULL) {
+            merkle_free(t);
+            return NULL;
+        }
+    }
+
+    /* Level 0: leaf hashes. For n == 0 the single node is SHA-256(""). */
+    if (n == 0) {
+        sha256(NULL, 0, t->levels[0][0].b);
+        t->flags[0] = 0;
+    } else {
+        for (i = 0; i < n; i++) {
+            if (leaves[i] == NULL && lens[i] > 0) {
+                merkle_free(t);
+                return NULL;
+            }
+            leaf_hash(leaves[i], lens[i], &t->levels[0][i]);
+        }
+    }
+
+    /* Levels 1..top: pair children; promote an unmatched last node. */
+    for (l = 1; l < t->level_count; l++) {
+        size_t below = t->level_sizes[l - 1];
+        size_t above = t->level_sizes[l];
+        size_t off = level_offset(t, l);
+        for (i = 0; i < above; i++) {
+            size_t left = 2 * i;
+            size_t right = 2 * i + 1;
+            if (right < below) {
+                internal_hash(&t->levels[l - 1][left], &t->levels[l - 1][right],
+                              &t->levels[l][i]);
+                t->flags[off + i] = 0;
+            } else {
+                /* Unmatched last node: promote unchanged, no hash. */
+                t->levels[l][i] = t->levels[l - 1][left];
+                t->flags[off + i] = 1;
+            }
+        }
+    }
+
+    return t;
+}
+
+int merkle_root(const MerkleTree *tree, Hash *out)
+{
+    if (tree == NULL || out == NULL || tree->level_count == 0 ||
+        tree->levels[tree->level_count - 1] == NULL) {
+        return -1;
+    }
+    *out = tree->levels[tree->level_count - 1][0];
+    return 0;
+}
+
+size_t merkle_leaf_count(const MerkleTree *tree)
+{
+    return (tree != NULL) ? tree->leaf_count : 0;
+}
+
+size_t merkle_level_count(const MerkleTree *tree)
+{
+    return (tree != NULL) ? tree->level_count : 0;
+}
+
+size_t merkle_level_size(const MerkleTree *tree, size_t level)
+{
+    if (tree == NULL || level >= tree->level_count) {
+        return 0;
+    }
+    return tree->level_sizes[level];
+}
+
+const Hash *merkle_node(const MerkleTree *tree, size_t level, size_t idx)
+{
+    if (tree == NULL || level >= tree->level_count || idx >= tree->level_sizes[level]) {
+        return NULL;
+    }
+    return &tree->levels[level][idx];
+}
+
+int merkle_node_promoted(const MerkleTree *tree, size_t level, size_t idx)
+{
+    if (tree == NULL || level >= tree->level_count || idx >= tree->level_sizes[level]) {
+        return -1;
+    }
+    return tree->flags[level_offset(tree, level) + idx];
+}
+
+void merkle_free(MerkleTree *tree)
+{
+    size_t l;
+    if (tree == NULL) {
+        return;
+    }
+    if (tree->levels != NULL) {
+        for (l = 0; l < tree->level_count; l++) {
+            free(tree->levels[l]);
+        }
+        free(tree->levels);
+    }
+    free(tree->level_sizes);
+    free(tree->flags);
+    free(tree);
+}
