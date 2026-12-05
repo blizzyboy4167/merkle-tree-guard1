@@ -41,6 +41,12 @@ MerkleProof *merkle_proof(const MerkleTree *tree, size_t idx);
 int merkle_verify(const Hash *root, const uint8_t *data, size_t len,
                   const MerkleProof *proof);
 
+/* Compare two trees leaf by leaf, descending only into subtrees whose
+ * hashes differ. Writes up to cap differing leaf indices (ascending) to
+ * out_idx and returns the total count of differing leaves, or -1 if the
+ * leaf counts differ or an argument is invalid. */
+long merkle_diff(const MerkleTree *a, const MerkleTree *b, size_t *out_idx, size_t cap);
+
 size_t merkle_leaf_count(const MerkleTree *tree);
 size_t merkle_level_count(const MerkleTree *tree);
 size_t merkle_level_size(const MerkleTree *tree, size_t level);

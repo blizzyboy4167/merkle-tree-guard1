@@ -342,6 +342,140 @@ int main(void)
         check(merkle_verify(NULL, &d, 1, NULL) == 0, "verify rejects NULL root");
     }
 
+    /* --- merkle_diff: trees of 1, 5, 8 and 100 leaves --- */
+    {
+        /* Builds a tree over n leaves with data derived from the index. */
+        #define DIFF_MAX 100
+        uint8_t base[DIFF_MAX][2];
+        const uint8_t *dptrs[DIFF_MAX];
+        size_t dlens[DIFF_MAX];
+        size_t k;
+        for (k = 0; k < DIFF_MAX; k++) {
+            base[k][0] = (uint8_t)k;
+            base[k][1] = (uint8_t)(k * 7 + 3);
+            dptrs[k] = base[k];
+            dlens[k] = 2;
+        }
+
+        {
+            size_t sizes[] = { 1, 5, 8, 100 };
+            size_t s;
+            char name[96];
+            for (s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+                size_t n = sizes[s];
+                MerkleTree *t = merkle_build(dptrs, dlens, n);
+
+                /* 0 changed leaves. */
+                {
+                    MerkleTree *u = merkle_build(dptrs, dlens, n);
+                    size_t idx[8] = { 99, 99, 99 };
+                    snprintf(name, sizeof(name), "n=%zu diff 0 changed -> 0", n);
+                    check(t != NULL && u != NULL && merkle_diff(t, u, idx, 8) == 0,
+                          name);
+                    merkle_free(u);
+                }
+
+                /* 1 changed leaf: the middle one. */
+                {
+                    uint8_t mod[2];
+                    const uint8_t *mptrs[DIFF_MAX];
+                    MerkleTree *u;
+                    size_t idx[8] = { 99, 99, 99 };
+                    long r;
+                    memcpy(mptrs, dptrs, n * sizeof(mptrs[0]));
+                    mod[0] = base[n / 2][0];
+                    mod[1] = (uint8_t)(base[n / 2][1] ^ 0x55);
+                    mptrs[n / 2] = mod;
+                    u = merkle_build(mptrs, dlens, n);
+                    snprintf(name, sizeof(name), "n=%zu diff 1 changed (idx %zu)", n, n / 2);
+                    r = (t != NULL && u != NULL) ? merkle_diff(t, u, idx, 8) : -1;
+                    check(r == 1 && idx[0] == n / 2, name);
+                    merkle_free(u);
+                }
+
+                /* Several changed leaves: first, middle, last. */
+                if (n >= 3) {
+                    size_t changed[3] = { 0, n / 2, n - 1 };
+                    uint8_t mod[3][2];
+                    const uint8_t *mptrs[DIFF_MAX];
+                    MerkleTree *u;
+                    size_t idx[8];
+                    long r;
+                    size_t c;
+                    memcpy(mptrs, dptrs, n * sizeof(mptrs[0]));
+                    for (c = 0; c < 3; c++) {
+                        mod[c][0] = base[changed[c]][0];
+                        mod[c][1] = (uint8_t)(base[changed[c]][1] ^ 0x55);
+                        mptrs[changed[c]] = mod[c];
+                    }
+                    u = merkle_build(mptrs, dlens, n);
+                    snprintf(name, sizeof(name), "n=%zu diff 3 changed", n);
+                    r = (t != NULL && u != NULL) ? merkle_diff(t, u, idx, 8) : -1;
+                    check(r == 3 && idx[0] == 0 && idx[1] == n / 2 && idx[2] == n - 1,
+                          name);
+
+                    /* Cap respected: full count returned, only cap written.
+                     * Pre-checked idx[1] and idx[2] sentinel values. */
+                    if (u != NULL && t != NULL) {
+                        size_t idx2[8];
+                        long r2;
+                        idx2[0] = 99;
+                        idx2[1] = 99;
+                        r2 = merkle_diff(t, u, idx2, 1);
+                        snprintf(name, sizeof(name), "n=%zu diff cap=1 keeps count, writes 1", n);
+                        check(r2 == 3 && idx2[0] == 0 && idx2[1] == 99, name);
+                    }
+                    merkle_free(u);
+                }
+
+                /* cap = 0: count only, never writes. */
+                if (t != NULL && n >= 3) {
+                    uint8_t mod[2];
+                    const uint8_t *mptrs[DIFF_MAX];
+                    MerkleTree *u;
+                    long r;
+                    memcpy(mptrs, dptrs, n * sizeof(mptrs[0]));
+                    mod[0] = base[0][0];
+                    mod[1] = (uint8_t)(base[0][1] ^ 0x55);
+                    mptrs[0] = mod;
+                    u = merkle_build(mptrs, dlens, n);
+                    snprintf(name, sizeof(name), "n=%zu diff cap=0 with NULL out", n);
+                    r = (u != NULL) ? merkle_diff(t, u, NULL, 0) : -1;
+                    check(r == 1, name);
+                    merkle_free(u);
+                }
+
+                /* Same tree against itself: 0. */
+                snprintf(name, sizeof(name), "n=%zu diff against itself -> 0", n);
+                check(t != NULL && merkle_diff(t, t, NULL, 0) == 0, name);
+
+                merkle_free(t);
+            }
+        }
+
+        /* Mismatched leaf counts. */
+        {
+            MerkleTree *t3 = merkle_build(dptrs, dlens, 3);
+            MerkleTree *t4 = merkle_build(dptrs, dlens, 4);
+            size_t idx[4];
+            check(t3 != NULL && t4 != NULL && merkle_diff(t3, t4, idx, 4) == -1,
+                  "diff mismatched leaf counts -> -1");
+            merkle_free(t3);
+            merkle_free(t4);
+        }
+
+        /* Invalid arguments. */
+        {
+            MerkleTree *t = merkle_build(dptrs, dlens, 5);
+            size_t idx[4];
+            check(merkle_diff(NULL, t, idx, 4) == -1, "diff NULL a -> -1");
+            check(merkle_diff(t, NULL, idx, 4) == -1, "diff NULL b -> -1");
+            check(t != NULL && merkle_diff(t, t, NULL, 4) == -1,
+                  "diff NULL out with cap > 0 -> -1");
+            merkle_free(t);
+        }
+    }
+
     if (failures > 0) {
         printf("%d test(s) FAILED\n", failures);
         return 1;

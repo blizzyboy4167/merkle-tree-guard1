@@ -309,6 +309,55 @@ MerkleProof *merkle_proof(const MerkleTree *tree, size_t idx)
     return p;
 }
 
+/* Collect differing leaf indices by descending only into subtrees whose
+ * node hashes differ. Both trees have identical shape (equal leaf counts),
+ * so equal hashes prove equal subtrees. Preorder (left to right) keeps the
+ * written indices ascending; *count accumulates the true total while at
+ * most cap indices are written. Costs O(k log n) hash comparisons for k
+ * differing leaves; no hashing at all. */
+static void diff_descend(const MerkleTree *a, const MerkleTree *b,
+                         size_t level, size_t idx,
+                         size_t *out_idx, size_t cap, size_t *count)
+{
+    const Hash *ha = &a->levels[level][idx];
+    const Hash *hb = &b->levels[level][idx];
+
+    if (memcmp(ha->b, hb->b, 32) == 0) {
+        return; /* identical subtree: prune */
+    }
+    if (level == 0) {
+        if (*count < cap) {
+            out_idx[*count] = idx;
+        }
+        (*count)++;
+        return;
+    }
+    /* Children live at level-1: left = 2*idx, right = 2*idx+1. For a
+     * promoted node the right child is past the end of level-1, so the
+     * "right < size" test skips it automatically. */
+    diff_descend(a, b, level - 1, 2 * idx, out_idx, cap, count);
+    if (2 * idx + 1 < a->level_sizes[level - 1]) {
+        diff_descend(a, b, level - 1, 2 * idx + 1, out_idx, cap, count);
+    }
+}
+
+long merkle_diff(const MerkleTree *a, const MerkleTree *b, size_t *out_idx, size_t cap)
+{
+    size_t count = 0;
+
+    if (a == NULL || b == NULL || (out_idx == NULL && cap > 0)) {
+        return -1;
+    }
+    if (a->leaf_count != b->leaf_count) {
+        return -1;
+    }
+    if (a->leaf_count == 0) {
+        return 0; /* both roots are SHA-256("") */
+    }
+    diff_descend(a, b, a->level_count - 1, 0, out_idx, cap, &count);
+    return (long)count;
+}
+
 void merkle_proof_free(MerkleProof *proof)
 {
     if (proof == NULL) {
