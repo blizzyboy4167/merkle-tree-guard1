@@ -1,0 +1,12 @@
+*.o
+*.exe
+*.out
+build/
+mtguard
+manifest.json
+tree.json
+verify.json
+.claude/
+.vscode/
+.idea/
+.DS_Store
