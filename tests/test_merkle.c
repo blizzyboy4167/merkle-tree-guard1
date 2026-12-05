@@ -56,6 +56,47 @@ static void internal_of(const Hash *l, const Hash *r, Hash *out)
     sha256(buf, 65, out->b);
 }
 
+/* xorshift32: small deterministic PRNG, seeded once with a fixed value so
+ * every run of the randomised tests exercises the same sequence. */
+static uint32_t rng_state;
+
+static uint32_t rnd32(void)
+{
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 17;
+    rng_state ^= rng_state << 5;
+    return rng_state;
+}
+
+static size_t rnd_below(size_t bound)
+{
+    return (bound == 0) ? 0 : (size_t)(rnd32() % (uint32_t)bound);
+}
+
+/* True if both trees have identical levels, node hashes and promoted flags. */
+static int trees_equal(const MerkleTree *a, const MerkleTree *b)
+{
+    size_t l, j;
+    if (a == NULL || b == NULL) {
+        return 0;
+    }
+    if (merkle_level_count(a) != merkle_level_count(b)) {
+        return 0;
+    }
+    for (l = 0; l < merkle_level_count(a); l++) {
+        if (merkle_level_size(a, l) != merkle_level_size(b, l)) {
+            return 0;
+        }
+        for (j = 0; j < merkle_level_size(a, l); j++) {
+            if (!hash_eq(merkle_node(a, l, j), merkle_node(b, l, j)) ||
+                merkle_node_promoted(a, l, j) != merkle_node_promoted(b, l, j)) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 int main(void)
 {
     /* Leaf data "L0".."L4", 2 bytes each. */
@@ -214,42 +255,18 @@ int main(void)
             char name[64];
             MerkleTree *t = merkle_build(ptrs6, lens6, N);
             MerkleTree *r;
-            int same = 1;
-            size_t l, j;
+            int same;
             snprintf(name, sizeof(name), "update leaf %zu equals rebuild", idx);
             if (t == NULL) {
                 check(0, name);
                 continue;
             }
             data6[idx][0] = (uint8_t)('X');
-            if (merkle_update(t, idx, data6[idx], 2) != 0) {
-                same = 0;
-            }
+            same = (merkle_update(t, idx, data6[idx], 2) == 0);
             r = merkle_build(ptrs6, lens6, N);
-            if (r == NULL) {
-                same = 0;
-            } else {
-                if (merkle_level_count(t) != merkle_level_count(r)) {
-                    same = 0;
-                } else {
-                    for (l = 0; l < merkle_level_count(t) && same; l++) {
-                        if (merkle_level_size(t, l) != merkle_level_size(r, l)) {
-                            same = 0;
-                            break;
-                        }
-                        for (j = 0; j < merkle_level_size(t, l); j++) {
-                            if (!hash_eq(merkle_node(t, l, j), merkle_node(r, l, j)) ||
-                                merkle_node_promoted(t, l, j) !=
-                                    merkle_node_promoted(r, l, j)) {
-                                same = 0;
-                                break;
-                            }
-                        }
-                    }
-                }
-                merkle_free(r);
-            }
+            same = same && trees_equal(t, r);
             check(same, name);
+            merkle_free(r);
             merkle_free(t);
         }
     }
@@ -474,6 +491,173 @@ int main(void)
                   "diff NULL out with cap > 0 -> -1");
             merkle_free(t);
         }
+    }
+
+    /* --- randomised tests, fixed seed --- */
+    {
+        enum { ITER = 200, MAXN = 64, MAX_CHANGED = 3 };
+        size_t iter;
+        int rand_failures = 0;
+        char name[96];
+
+        rng_state = 0x12345678u; /* fixed seed: same sequence every run */
+
+        for (iter = 0; iter < ITER && rand_failures == 0; iter++) {
+            size_t n = 1 + rnd_below(MAXN);
+            uint8_t data[MAXN][2];
+            uint8_t data2[MAXN][2];
+            const uint8_t *ptrs[MAXN];
+            const uint8_t *ptrs2[MAXN];
+            size_t lens[MAXN];
+            size_t i;
+            MerkleTree *t;
+            Hash root;
+
+            for (i = 0; i < n; i++) {
+                data[i][0] = (uint8_t)rnd32();
+                data[i][1] = (uint8_t)rnd32();
+                ptrs[i] = data[i];
+                lens[i] = 2;
+            }
+            t = merkle_build(ptrs, lens, n);
+            if (t == NULL) {
+                printf("FAIL randomised iter %zu: build\n", iter);
+                rand_failures++;
+                break;
+            }
+
+            /* 0..4 random updates, each must match a full rebuild. */
+            {
+                size_t m = rnd_below(5);
+                size_t u;
+                for (u = 0; u < m && rand_failures == 0; u++) {
+                    size_t idx = rnd_below(n);
+                    MerkleTree *r;
+                    data[idx][0] = (uint8_t)rnd32();
+                    data[idx][1] = (uint8_t)rnd32();
+                    if (merkle_update(t, idx, data[idx], 2) != 0) {
+                        printf("FAIL randomised iter %zu: update idx %zu\n", iter, idx);
+                        rand_failures++;
+                        break;
+                    }
+                    r = merkle_build(ptrs, lens, n);
+                    if (!trees_equal(t, r)) {
+                        printf("FAIL randomised iter %zu: update idx %zu != rebuild\n",
+                               iter, idx);
+                        rand_failures++;
+                    }
+                    merkle_free(r);
+                }
+            }
+
+            /* Every leaf's proof must verify against the (current) root,
+             * and fail for a different leaf's data. */
+            if (rand_failures == 0 && merkle_root(t, &root) != 0) {
+                printf("FAIL randomised iter %zu: merkle_root\n", iter);
+                rand_failures++;
+            }
+            for (i = 0; i < n && rand_failures == 0; i++) {
+                MerkleProof *p = merkle_proof(t, i);
+                if (p == NULL) {
+                    printf("FAIL randomised iter %zu: proof NULL for leaf %zu\n", iter, i);
+                    rand_failures++;
+                    break;
+                }
+                if (merkle_verify(&root, data[i], 2, p) != 1) {
+                    printf("FAIL randomised iter %zu: proof of leaf %zu does not verify\n",
+                           iter, i);
+                    rand_failures++;
+                }
+                if (n > 1) {
+                    size_t j = (i + 1) % n;
+                    if (merkle_verify(&root, data[j], 2, p) != 0) {
+                        printf("FAIL randomised iter %zu: proof of leaf %zu verifies leaf %zu data\n",
+                               iter, i, j);
+                        rand_failures++;
+                    }
+                }
+                merkle_proof_free(p);
+            }
+
+            /* diff between the updated tree and a rebuild of the same
+             * data must be exactly empty. */
+            if (rand_failures == 0) {
+                MerkleTree *r = merkle_build(ptrs, lens, n);
+                if (!trees_equal(t, r) || merkle_diff(t, r, NULL, 0) != 0) {
+                    printf("FAIL randomised iter %zu: diff(t, rebuild) != 0\n", iter);
+                    rand_failures++;
+                }
+                merkle_free(r);
+            }
+
+            /* diff returns exactly the changed leaves: copy the data,
+             * change 1..3 random distinct leaves, rebuild, compare. */
+            if (rand_failures == 0) {
+                size_t changed[MAX_CHANGED] = { 0, 0, 0 };
+                size_t k = 1 + rnd_below(MAX_CHANGED);
+                size_t c, found;
+                size_t idx[8];
+                long r;
+                MerkleTree *u;
+                if (k > n) {
+                    k = n; /* cannot pick more distinct leaves than exist */
+                }
+                memcpy(data2, data, n * 2);
+                for (c = 0; c < n; c++) {
+                    ptrs2[c] = data2[c];
+                }
+                for (c = 0; c < k; c++) {
+                    size_t pick;
+                    int dup;
+                    do {
+                        pick = rnd_below(n);
+                        dup = 0;
+                        for (found = 0; found < c; found++) {
+                            if (changed[found] == pick) {
+                                dup = 1;
+                                break;
+                            }
+                        }
+                    } while (dup);
+                    changed[c] = pick;
+                    data2[pick][0] = (uint8_t)rnd32();
+                    data2[pick][1] = (uint8_t)rnd32();
+                }
+                /* changed[] is not sorted; diff output must be ascending. */
+                for (c = 0; c < k; c++) {
+                    size_t a2, b2;
+                    for (a2 = c + 1; a2 < k; a2++) {
+                        if (changed[a2] < changed[c]) {
+                            b2 = changed[c];
+                            changed[c] = changed[a2];
+                            changed[a2] = b2;
+                        }
+                    }
+                }
+                u = merkle_build(ptrs2, lens, n);
+                r = (u != NULL) ? merkle_diff(t, u, idx, 8) : -1;
+                if (r != (long)k) {
+                    printf("FAIL randomised iter %zu: diff returned %ld, expected %zu\n",
+                           iter, r, k);
+                    rand_failures++;
+                } else {
+                    for (c = 0; c < k; c++) {
+                        if (idx[c] != changed[c]) {
+                            printf("FAIL randomised iter %zu: diff idx[%zu]=%zu, expected %zu\n",
+                                   iter, c, idx[c], changed[c]);
+                            rand_failures++;
+                        }
+                    }
+                }
+                merkle_free(u);
+            }
+
+            merkle_free(t);
+        }
+
+        snprintf(name, sizeof(name), "randomised: %d iterations of update/proof/diff (seed fixed)",
+                 ITER);
+        check(rand_failures == 0, name);
     }
 
     if (failures > 0) {
