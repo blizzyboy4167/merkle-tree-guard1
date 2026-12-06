@@ -726,18 +726,17 @@ function renderTree(data, flyIn = true, pulseMode = null) {
     }
   }
 
+  const minX = Math.min(...positions.flatMap(p => p.map(v => v.x)));
+  const labelX = minX - 4.2;
+
   for (let l = 0; l < levelCount; l++) {
-    const anchorIndex = positions[l].reduce(
-      (leftmost, pos, index, all) => (pos.x < all[leftmost].x ? index : leftmost),
-      0
-    );
-    const anchor = levelMeshes[l][anchorIndex];
+    const y = positions[l][0].y;
     const div = document.createElement('div');
     div.className = 'level-label';
     div.textContent = l === levelCount - 1 ? 'root' : l === 0 ? 'L0 · leaves' : `L${l}`;
     const label = new CSS2DObject(div);
-    label.position.set(-2.6 / anchor.userData.baseScale, 0, 0);
-    anchor.add(label);
+    label.position.set(labelX, y, 0);
+    treeGroup.add(label);
   }
 
   const addEdges = (verts) => {
@@ -864,17 +863,18 @@ function updateStatusSummary() {
   setStatus(parts.join(' · '));
 }
 
-function validateLoadedReferences() {
-  if (!loadedTree) return;
+function validateLoadedReferences(verifyData = null, proofData = null) {
+  if (!loadedTree) return { ok: true, issues: [] };
 
   const issues = [];
   const leafCount = loadedTree.leaf_count;
 
-  if (loadedProof) {
-    if (loadedProof.leaf_index >= leafCount) {
-      issues.push(`proof.json leaf_index ${loadedProof.leaf_index} is outside the tree (leaf_count ${leafCount}).`);
+  const proof = proofData || loadedProof;
+  if (proof) {
+    if (proof.leaf_index >= leafCount) {
+      issues.push(`proof.json leaf_index ${proof.leaf_index} is outside the tree (leaf_count ${leafCount}).`);
     } else {
-      let index = loadedProof.leaf_index;
+      let index = proof.leaf_index;
       let expectedSteps = 0;
       for (let level = 0; level < loadedTree.levels.length - 1; level++) {
         const width = loadedTree.levels[level].length;
@@ -882,23 +882,24 @@ function validateLoadedReferences() {
         if (!promoted) expectedSteps++;
         index = Math.floor(index / 2);
       }
-      if (loadedProof.steps.length !== expectedSteps) {
+      if (proof.steps.length !== expectedSteps) {
         issues.push(
-          `proof.json has ${loadedProof.steps.length} steps; this leaf and tree depth require ${expectedSteps}.`
+          `proof.json has ${proof.steps.length} steps; this leaf and tree depth require ${expectedSteps}.`
         );
       }
     }
   }
 
-  if (loadedVerify) {
-    for (const index of loadedVerify.changed_leaves) {
+  const verify = verifyData || loadedVerify;
+  if (verify) {
+    for (const index of verify.changed_leaves) {
       if (index >= leafCount) {
         issues.push(`verify.json changed_leaves index ${index} is outside the tree (leaf_count ${leafCount}).`);
       }
     }
   }
 
-  if (issues.length > 0) showError(issues.join(' '));
+  return { ok: issues.length === 0, issues };
 }
 
 function applyJsonData(data, expectedKind = null) {
@@ -913,29 +914,50 @@ function applyJsonData(data, expectedKind = null) {
     if (err) return showError(err);
     hideError();
     loadedTree = data;
+    loadedVerify = null;
+    loadedProof = null;
+    hideVerifyUI();
+    hideProofUI();
     renderTree(loadedTree, true, null);
   } else if (kind === 'verify') {
     const err = validateVerifyJson(data);
     if (err) return showError(err);
+    if (!loadedTree) {
+      showError('Load tree.json first, so there is something to highlight');
+      return;
+    }
+    const validation = validateLoadedReferences(data, null);
+    if (!validation.ok) {
+      hideVerifyUI();
+      hideProofUI();
+      showError(validation.issues.join(' '));
+      renderTree(loadedTree, false, null);
+      return;
+    }
     hideError();
     loadedVerify = data;
     updateVerifyUI(data);
-    if (loadedTree) renderTree(loadedTree, false, 'verify');
-    else updateStatusSummary();
+    renderTree(loadedTree, false, 'verify');
   } else if (kind === 'proof') {
     const err = validateProofJson(data);
     if (err) return showError(err);
+    if (!loadedTree) {
+      showError('Load tree.json first, so there is something to highlight');
+      return;
+    }
+    const validation = validateLoadedReferences(null, data);
+    if (!validation.ok) {
+      hideVerifyUI();
+      hideProofUI();
+      showError(validation.issues.join(' '));
+      renderTree(loadedTree, false, null);
+      return;
+    }
     hideError();
     loadedProof = data;
     updateProofUI(data);
-    if (loadedTree) renderTree(loadedTree, false, 'proof');
-    else {
-      updateStatusSummary();
-      updateA11yOutline();
-    }
+    renderTree(loadedTree, false, 'proof');
   }
-
-  validateLoadedReferences();
 }
 
 function updateA11yOutline() {

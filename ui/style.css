@@ -175,6 +175,16 @@ body {
   background: var(--accent-bg-hover);
 }
 
+.btn-neutral {
+  background: transparent;
+  border-color: var(--accent-border);
+  color: var(--text-main);
+}
+
+.btn-neutral:hover {
+  background: var(--accent-bg-hover);
+}
+
 .btn-secondary {
   background: var(--btn-sec-bg);
   border-color: var(--btn-sec-border);
@@ -310,14 +320,15 @@ body {
   flex-shrink: 0;
 }
 
-/* Floating Verify Banner */
+/* Floating Verify Banner - docked below root hash bar, centered */
 .verify-banner {
-  top: calc(var(--edge-top) + 48px);
-  left: calc(var(--edge-left) + 412px);
+  top: calc(var(--edge-top) + 56px);
+  left: 50%;
+  transform: translateX(-50%);
   display: flex;
   align-items: center;
   gap: var(--gap-md);
-  max-width: min(440px, calc(100vw - var(--edge-left) - var(--edge-right) - 412px));
+  max-width: min(600px, calc(100vw - 32px));
   z-index: 25;
   transition: opacity 0.2s ease, transform 0.2s ease;
 }
@@ -830,6 +841,7 @@ body {
     max-width: none;
     top: auto;
     bottom: calc(var(--edge-bottom) + 116px);
+    transform: none;
   }
 
   .empty-overlay {
