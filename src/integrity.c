@@ -686,3 +686,314 @@ fail:
     free(data);
     return rc;
 }
+
+/* ------------------------------------------------------------------ */
+/* verify_dir                                                          */
+/* ------------------------------------------------------------------ */
+
+/* Growable list of heap path strings. */
+typedef struct {
+    char **items;
+    size_t count;
+    size_t cap;
+} StrList;
+
+static int strlist_push(StrList *l, const char *s)
+{
+    if (l->count == l->cap) {
+        size_t ncap = (l->cap == 0) ? 8 : l->cap * 2;
+        char **ni = realloc(l->items, ncap * sizeof(char *));
+        if (ni == NULL) {
+            return -1;
+        }
+        l->items = ni;
+        l->cap = ncap;
+    }
+    l->items[l->count] = dupstr(s);
+    if (l->items[l->count] == NULL) {
+        return -1;
+    }
+    l->count++;
+    return 0;
+}
+
+static void strlist_free(StrList *l)
+{
+    size_t i;
+    for (i = 0; i < l->count; i++) {
+        free(l->items[i]);
+    }
+    free(l->items);
+    l->items = NULL;
+    l->count = 0;
+    l->cap = 0;
+}
+
+/* Growable size_t list (changed leaf indices). */
+typedef struct {
+    size_t *items;
+    size_t count;
+    size_t cap;
+} SizeList;
+
+static int sizelist_push(SizeList *l, size_t v)
+{
+    if (l->count == l->cap) {
+        size_t ncap = (l->cap == 0) ? 8 : l->cap * 2;
+        size_t *ni = realloc(l->items, ncap * sizeof(size_t));
+        if (ni == NULL) {
+            return -1;
+        }
+        l->items = ni;
+        l->cap = ncap;
+    }
+    l->items[l->count++] = v;
+    return 0;
+}
+
+static void sizelist_free(SizeList *l)
+{
+    free(l->items);
+    l->items = NULL;
+    l->count = 0;
+    l->cap = 0;
+}
+
+/* Indirect index entry: lets us sort manifest paths while remembering
+ * the original manifest order for changed_leaves. */
+typedef struct {
+    const char *path;
+    size_t orig;
+} IdxEnt;
+
+static int idx_cmp(const void *a, const void *b)
+{
+    return strcmp(((const IdxEnt *)a)->path, ((const IdxEnt *)b)->path);
+}
+
+static int manifest_is_sorted(const Manifest *m)
+{
+    size_t i;
+    for (i = 1; i < m->count; i++) {
+        if (strcmp(m->files[i - 1].path, m->files[i].path) > 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Build a Merkle tree over manifest-style entries: leaf data = path,
+ * 0x00, file hash. O(n) hashes. */
+static int build_tree_from_entries(const FileEntry *files, size_t count,
+                                   MerkleTree **out)
+{
+    uint8_t **leafdata = NULL;
+    size_t *leaflen = NULL;
+    MerkleTree *tree;
+    size_t i;
+    int rc = -1;
+
+    *out = NULL;
+    if (count > 0) {
+        leafdata = malloc(count * sizeof(uint8_t *));
+        leaflen = malloc(count * sizeof(size_t));
+        if (leafdata == NULL || leaflen == NULL) {
+            goto done;
+        }
+        for (i = 0; i < count; i++) {
+            size_t plen = strlen(files[i].path);
+            uint8_t *buf = malloc(plen + 1 + 32);
+            if (buf == NULL) {
+                count = i; /* only the first i buffers exist */
+                goto done;
+            }
+            memcpy(buf, files[i].path, plen);
+            buf[plen] = 0x00;
+            memcpy(buf + plen + 1, files[i].hash.b, 32);
+            leafdata[i] = buf;
+            leaflen[i] = plen + 1 + 32;
+        }
+    }
+    tree = merkle_build((const uint8_t *const *)leafdata, leaflen, count);
+    if (tree != NULL) {
+        *out = tree;
+        rc = 0;
+    }
+
+done:
+    if (leafdata != NULL) {
+        for (i = 0; i < count; i++) {
+            free(leafdata[i]);
+        }
+        free(leafdata);
+        free(leaflen);
+    }
+    return rc;
+}
+
+int verify_dir(const Manifest *m, const char *dir, VerifyReport *out)
+{
+    Manifest cur;
+    IdxEnt *sorted = NULL;
+    StrList mod = { NULL, 0, 0 };
+    StrList miss = { NULL, 0, 0 };
+    StrList add = { NULL, 0, 0 };
+    SizeList changed = { NULL, 0, 0 };
+    size_t i, j;
+    int rc = -1;
+
+    if (m == NULL || dir == NULL || out == NULL) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+
+    if (manifest_build(dir, &cur) != 0) {
+        return -1;
+    }
+
+    out->root_expected = m->root;
+    out->root_actual = cur.root;
+
+    /* Sort an index over the manifest's paths; orig remembers manifest
+     * order for changed_leaves. Merge with the (sorted) disk manifest. */
+    if (m->count > 0) {
+        sorted = malloc(m->count * sizeof(IdxEnt));
+        if (sorted == NULL) {
+            goto done;
+        }
+        for (i = 0; i < m->count; i++) {
+            sorted[i].path = m->files[i].path;
+            sorted[i].orig = i;
+        }
+        qsort(sorted, m->count, sizeof(IdxEnt), idx_cmp);
+    }
+
+    i = 0;
+    j = 0;
+    while (i < m->count && j < cur.count) {
+        int c = strcmp(sorted[i].path, cur.files[j].path);
+        if (c == 0) {
+            if (memcmp(m->files[sorted[i].orig].hash.b, cur.files[j].hash.b, 32) != 0) {
+                if (strlist_push(&mod, sorted[i].path) != 0 ||
+                    sizelist_push(&changed, sorted[i].orig) != 0) {
+                    goto done;
+                }
+            }
+            i++;
+            j++;
+        } else if (c < 0) {
+            if (strlist_push(&miss, sorted[i].path) != 0) {
+                goto done;
+            }
+            i++;
+        } else {
+            if (strlist_push(&add, cur.files[j].path) != 0) {
+                goto done;
+            }
+            j++;
+        }
+    }
+    for (; i < m->count; i++) {
+        if (strlist_push(&miss, sorted[i].path) != 0) {
+            goto done;
+        }
+    }
+    for (; j < cur.count; j++) {
+        if (strlist_push(&add, cur.files[j].path) != 0) {
+            goto done;
+        }
+    }
+
+    /* Cross-check with merkle_diff when leaf counts match and the
+     * manifest is stored in sorted order (diff compares positionally).
+     * A modified file always differs at its own position, so every
+     * changed index must appear in the diff set; the converse need not
+     * hold (renames and delete/add pairs also shift leaf hashes). */
+    if (m->count == cur.count && manifest_is_sorted(m)) {
+        MerkleTree *ta = NULL, *tb = NULL;
+        size_t *diffidx = malloc((m->count > 0 ? m->count : 1) * sizeof(size_t));
+        int agree = 0;
+        if (diffidx != NULL &&
+            build_tree_from_entries(m->files, m->count, &ta) == 0 &&
+            build_tree_from_entries(cur.files, cur.count, &tb) == 0) {
+            long nd = merkle_diff(ta, tb, diffidx, m->count);
+            if (nd >= 0 && (size_t)nd >= changed.count) {
+                size_t k, q;
+                agree = 1;
+                for (k = 0; k < changed.count && agree; k++) {
+                    int found = 0;
+                    for (q = 0; q < (size_t)nd; q++) {
+                        if (diffidx[q] == changed.items[k]) {
+                            found = 1;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        agree = 0;
+                    }
+                }
+            }
+        }
+        free(diffidx);
+        merkle_free(ta);
+        merkle_free(tb);
+        if (!agree) {
+            goto done; /* internal inconsistency */
+        }
+    }
+
+    out->n_modified = mod.count;
+    out->modified = mod.items;
+    mod.items = NULL;
+    mod.count = 0;
+    out->n_missing = miss.count;
+    out->missing = miss.items;
+    miss.items = NULL;
+    miss.count = 0;
+    out->n_added = add.count;
+    out->added = add.items;
+    add.items = NULL;
+    add.count = 0;
+    out->n_changed_leaves = changed.count;
+    out->changed_leaves = changed.items;
+    changed.items = NULL;
+    changed.count = 0;
+
+    out->ok = (out->n_modified == 0 && out->n_missing == 0 &&
+               out->n_added == 0 &&
+               memcmp(out->root_expected.b, out->root_actual.b, 32) == 0)
+                  ? 1
+                  : 0;
+    rc = 0;
+
+done:
+    strlist_free(&mod);
+    strlist_free(&miss);
+    strlist_free(&add);
+    sizelist_free(&changed);
+    free(sorted);
+    manifest_free(&cur);
+    return rc;
+}
+
+void report_free(VerifyReport *report)
+{
+    size_t i;
+    if (report == NULL) {
+        return;
+    }
+    for (i = 0; i < report->n_modified; i++) {
+        free(report->modified[i]);
+    }
+    free(report->modified);
+    for (i = 0; i < report->n_missing; i++) {
+        free(report->missing[i]);
+    }
+    free(report->missing);
+    for (i = 0; i < report->n_added; i++) {
+        free(report->added[i]);
+    }
+    free(report->added);
+    free(report->changed_leaves);
+    memset(report, 0, sizeof(*report));
+}

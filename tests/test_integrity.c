@@ -461,6 +461,169 @@ int main(void)
         free(data);
     }
 
+    /* --- verify_dir --- */
+    {
+        static const char *VER = "t_ver_tmp";
+        Manifest vm;
+
+        /* Fresh flat dir: a.txt="A", b.txt="B", c.txt="C", created in
+         * scrambled order so manifest order (sorted) is a,b,c -> 0,1,2. */
+#define VER_RESET()                                                          \
+        do {                                                                 \
+            remove("t_ver_tmp/a.txt");                                       \
+            remove("t_ver_tmp/b.txt");                                       \
+            remove("t_ver_tmp/c.txt");                                       \
+            remove("t_ver_tmp/bb.txt");                                      \
+            remove("t_ver_tmp/d.txt");                                       \
+            MKDIR(VER);                                                      \
+            write_file("t_ver_tmp/c.txt", "C", 1);                           \
+            write_file("t_ver_tmp/a.txt", "A", 1);                           \
+            write_file("t_ver_tmp/b.txt", "B", 1);                           \
+        } while (0)
+
+        /* Build the reference manifest once; each scenario resets the
+         * directory, rebuilds the manifest, then mutates. */
+        VER_RESET();
+        check(manifest_build(VER, &vm) == 0 && vm.count == 3 &&
+                  strcmp(vm.files[0].path, "a.txt") == 0 &&
+                  strcmp(vm.files[1].path, "b.txt") == 0 &&
+                  strcmp(vm.files[2].path, "c.txt") == 0,
+              "verify setup: manifest order a,b,c");
+
+        /* 1. unchanged folder is ok */
+        {
+            VerifyReport r;
+            VER_RESET();
+            check(verify_dir(&vm, VER, &r) == 0, "verify unchanged runs");
+            check(r.ok == 1, "unchanged folder is ok");
+            check(r.n_modified == 0 && r.n_missing == 0 && r.n_added == 0 &&
+                      r.n_changed_leaves == 0,
+                  "unchanged report lists empty");
+            check(memcmp(r.root_expected.b, vm.root.b, 32) == 0 &&
+                      memcmp(r.root_actual.b, vm.root.b, 32) == 0,
+                  "unchanged roots match manifest");
+            report_free(&r);
+        }
+
+        /* 2. one modified file */
+        {
+            VerifyReport r;
+            VER_RESET();
+            write_file("t_ver_tmp/b.txt", "B2", 2);
+            check(verify_dir(&vm, VER, &r) == 0, "verify modified runs");
+            check(r.ok == 0, "modified folder not ok");
+            check(r.n_modified == 1 && strcmp(r.modified[0], "b.txt") == 0,
+                  "modified reports b.txt");
+            check(r.n_changed_leaves == 1 && r.changed_leaves[0] == 1,
+                  "changed_leaves == [1] (manifest index of b.txt)");
+            check(r.n_missing == 0 && r.n_added == 0, "modified: no missing/added");
+            check(memcmp(r.root_expected.b, vm.root.b, 32) == 0,
+                  "root_expected from manifest");
+            check(memcmp(r.root_actual.b, vm.root.b, 32) != 0,
+                  "root_actual differs after modification");
+            report_free(&r);
+        }
+
+        /* 3. one deleted file */
+        {
+            VerifyReport r;
+            VER_RESET();
+            remove("t_ver_tmp/c.txt");
+            check(verify_dir(&vm, VER, &r) == 0, "verify deleted runs");
+            check(r.ok == 0, "deleted folder not ok");
+            check(r.n_missing == 1 && strcmp(r.missing[0], "c.txt") == 0,
+                  "missing reports c.txt");
+            check(r.n_modified == 0 && r.n_added == 0 && r.n_changed_leaves == 0,
+                  "deleted: no modified/added");
+            report_free(&r);
+        }
+
+        /* 4. one added file */
+        {
+            VerifyReport r;
+            VER_RESET();
+            write_file("t_ver_tmp/d.txt", "D", 1);
+            check(verify_dir(&vm, VER, &r) == 0, "verify added runs");
+            check(r.ok == 0, "added folder not ok");
+            check(r.n_added == 1 && strcmp(r.added[0], "d.txt") == 0,
+                  "added reports d.txt");
+            check(r.n_modified == 0 && r.n_missing == 0 && r.n_changed_leaves == 0,
+                  "added: no modified/missing");
+            report_free(&r);
+        }
+
+        /* 5. modified, deleted and added together */
+        {
+            VerifyReport r;
+            VER_RESET();
+            write_file("t_ver_tmp/b.txt", "B2", 2);
+            remove("t_ver_tmp/c.txt");
+            write_file("t_ver_tmp/d.txt", "D", 1);
+            check(verify_dir(&vm, VER, &r) == 0, "verify combined runs");
+            check(r.ok == 0, "combined folder not ok");
+            check(r.n_modified == 1 && strcmp(r.modified[0], "b.txt") == 0,
+                  "combined modified == [b.txt]");
+            check(r.n_changed_leaves == 1 && r.changed_leaves[0] == 1,
+                  "combined changed_leaves == [1]");
+            check(r.n_missing == 1 && strcmp(r.missing[0], "c.txt") == 0,
+                  "combined missing == [c.txt]");
+            check(r.n_added == 1 && strcmp(r.added[0], "d.txt") == 0,
+                  "combined added == [d.txt]");
+            report_free(&r);
+        }
+
+        /* 6. a rename shows as missing plus added */
+        {
+            VerifyReport r;
+            VER_RESET();
+            rename("t_ver_tmp/b.txt", "t_ver_tmp/bb.txt");
+            check(verify_dir(&vm, VER, &r) == 0, "verify rename runs");
+            check(r.ok == 0, "renamed folder not ok");
+            check(r.n_missing == 1 && strcmp(r.missing[0], "b.txt") == 0,
+                  "rename missing == [b.txt]");
+            check(r.n_added == 1 && strcmp(r.added[0], "bb.txt") == 0,
+                  "rename added == [bb.txt]");
+            check(r.n_modified == 0 && r.n_changed_leaves == 0,
+                  "rename: no modified files");
+            report_free(&r);
+        }
+
+        /* 7. verify works with a manifest round-tripped through disk
+         * (saved outside the verified directory) */
+        {
+            VerifyReport r;
+            Manifest lm;
+            check(manifest_save(&vm, "t_int_tmp/vm.json") == 0 &&
+                      manifest_load("t_int_tmp/vm.json", &lm) == 0,
+                  "verify setup: save/load manifest");
+            VER_RESET();
+            check(verify_dir(&lm, VER, &r) == 0 && r.ok == 1,
+                  "verify ok with loaded manifest");
+            report_free(&r);
+            manifest_free(&lm);
+            remove("t_int_tmp/vm.json");
+        }
+
+        /* 8. errors */
+        {
+            VerifyReport r;
+            check(verify_dir(&vm, "t_ver_tmp/no_such_dir", &r) != 0,
+                  "verify fails for missing dir");
+            check(verify_dir(NULL, VER, &r) != 0, "verify rejects NULL manifest");
+            report_free(NULL); /* must not crash */
+            check(1, "report_free(NULL) is safe");
+        }
+
+        manifest_free(&vm);
+        /* remove leftover files so the temp dir can be deleted */
+        remove("t_ver_tmp/a.txt");
+        remove("t_ver_tmp/b.txt");
+        remove("t_ver_tmp/c.txt");
+        remove("t_ver_tmp/bb.txt");
+        remove("t_ver_tmp/d.txt");
+        RMDIR(VER);
+    }
+
     cleanup_tmp();
 
     if (failures > 0) {
