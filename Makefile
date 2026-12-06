@@ -14,10 +14,17 @@ CPPFLAGS = -Isrc
 
 OBJS    = sha256.o merkle.o integrity.o json.o
 TESTS   = test_sha256.exe test_merkle.exe test_integrity.exe
+MTGUARD = build/mtguard.exe
 
 .PHONY: all test clean
 
-all: $(OBJS)
+all: $(OBJS) $(MTGUARD)
+
+build:
+	mkdir -p build
+
+$(MTGUARD): src/main.c $(OBJS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OBJS) src/main.c -o $(MTGUARD)
 
 sha256.o: src/sha256.c src/sha256.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/sha256.c -o sha256.o
@@ -44,3 +51,4 @@ test: clean
 
 clean:
 	rm -f $(OBJS) $(TESTS)
+	rm -rf build
