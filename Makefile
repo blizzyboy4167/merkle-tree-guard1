@@ -38,10 +38,9 @@ json.o: src/json.c src/json.h
 integrity.o: src/integrity.c src/integrity.h src/json.h src/merkle.h src/sha256.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/integrity.c -o integrity.o
 
-# test depends on clean so that an overridden CFLAGS (e.g. adding
-# sanitizers) always triggers a full recompile instead of reusing
-# objects built with different flags.
-test: clean
+# test depends on clean+all so an overridden CFLAGS always recompiles,
+# and so the mtguard binary exists for the CLI tests.
+test: clean all
 	$(CC) $(CPPFLAGS) $(CFLAGS) src/sha256.c tests/test_sha256.c -o test_sha256.exe
 	$(CC) $(CPPFLAGS) $(CFLAGS) src/sha256.c src/merkle.c tests/test_merkle.c -o test_merkle.exe
 	$(CC) $(CPPFLAGS) $(CFLAGS) src/sha256.c src/merkle.c src/integrity.c src/json.c tests/test_integrity.c -o test_integrity.exe

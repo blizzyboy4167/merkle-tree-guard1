@@ -11,6 +11,7 @@
  */
 
 #include "integrity.h"
+#include "json.h"
 #include "merkle.h"
 
 #include <stdio.h>
@@ -54,6 +55,36 @@ static void write_file(const char *path, const char *data, size_t len)
     fclose(f);
 }
 
+/* Read a whole file into a heap buffer (NUL-terminated). NULL on error. */
+static char *read_file_all(const char *path, size_t *out_len)
+{
+    FILE *f = fopen(path, "rb");
+    long sz;
+    char *buf;
+    if (f == NULL) {
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) < 0) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    buf = malloc((size_t)sz + 1);
+    if (buf == NULL) {
+        fclose(f);
+        return NULL;
+    }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    buf[sz] = '\0';
+    *out_len = (size_t)sz;
+    return buf;
+}
+
 /* Contract rules, computed locally. Leaf hash = SHA-256(0x00 || leafdata),
  * where leafdata = path || 0x00 || file hash. */
 static void leaf_hash_of_path(const char *path, const Hash *filehash, Hash *out)
@@ -74,6 +105,532 @@ static void internal_of(const Hash *l, const Hash *r, Hash *out)
     memcpy(buf + 1, l->b, 32);
     memcpy(buf + 33, r->b, 32);
     sha256(buf, 65, out->b);
+}
+
+static void hex_of(const Hash *h, char out[65])
+{
+    static const char hexd[] = "0123456789abcdef";
+    int i;
+    for (i = 0; i < 32; i++) {
+        out[i * 2] = hexd[h->b[i] >> 4];
+        out[i * 2 + 1] = hexd[h->b[i] & 0x0f];
+    }
+    out[64] = '\0';
+}
+
+/* ---- minimal walkers over the mtguard JSON output files, built on the
+ *      src/json.* parser primitives ---- */
+
+static int parse_uint_value(JsonParser *p, size_t *out)
+{
+    size_t v = 0;
+    json_skip_ws(p);
+    if (p->cur >= p->end || *p->cur < '0' || *p->cur > '9') {
+        return -1;
+    }
+    while (p->cur < p->end && *p->cur >= '0' && *p->cur <= '9') {
+        v = v * 10 + (size_t)(*p->cur - '0');
+        p->cur++;
+    }
+    *out = v;
+    return 0;
+}
+
+static int parse_bool_value(JsonParser *p, int *out)
+{
+    json_skip_ws(p);
+    if (p->end - p->cur >= 4 && strncmp(p->cur, "true", 4) == 0) {
+        p->cur += 4;
+        *out = 1;
+        return 0;
+    }
+    if (p->end - p->cur >= 5 && strncmp(p->cur, "false", 5) == 0) {
+        p->cur += 5;
+        *out = 0;
+        return 0;
+    }
+    return -1;
+}
+
+static int parse_str_array(JsonParser *p, char arr[][128], size_t max, size_t *n)
+{
+    *n = 0;
+    if (json_expect(p, '[') != 0) {
+        return -1;
+    }
+    json_skip_ws(p);
+    if (json_expect(p, ']') == 0) {
+        return 0;
+    }
+    for (;;) {
+        char *v;
+        if (*n >= max) {
+            return -1;
+        }
+        v = json_parse_string(p);
+        if (v == NULL) {
+            return -1;
+        }
+        snprintf(arr[*n], 128, "%s", v);
+        free(v);
+        (*n)++;
+        json_skip_ws(p);
+        if (json_expect(p, ',') == 0) {
+            continue;
+        }
+        if (json_expect(p, ']') == 0) {
+            return 0;
+        }
+        return -1;
+    }
+}
+
+static int parse_uint_array(JsonParser *p, size_t arr[], size_t max, size_t *n)
+{
+    *n = 0;
+    if (json_expect(p, '[') != 0) {
+        return -1;
+    }
+    json_skip_ws(p);
+    if (json_expect(p, ']') == 0) {
+        return 0;
+    }
+    for (;;) {
+        if (*n >= max || parse_uint_value(p, &arr[*n]) != 0) {
+            return -1;
+        }
+        (*n)++;
+        json_skip_ws(p);
+        if (json_expect(p, ',') == 0) {
+            continue;
+        }
+        if (json_expect(p, ']') == 0) {
+            return 0;
+        }
+        return -1;
+    }
+}
+
+/* tree.json */
+typedef struct {
+    char hash[65];
+    char label[128];
+    int has_label;
+    int promoted;
+} TNode;
+
+typedef struct {
+    TNode nodes[16];
+    size_t n;
+} TLevel;
+
+typedef struct {
+    char alg[16];
+    size_t leaf_count;
+    char root[65];
+    TLevel levels[8];
+    size_t nlevels;
+} TreeJson;
+
+static int parse_tree_json(const char *data, size_t len, TreeJson *t)
+{
+    JsonParser p;
+    char *key;
+    memset(t, 0, sizeof(*t));
+    json_parser_init(&p, data, len);
+    if (json_expect(&p, '{') != 0) {
+        return -1;
+    }
+    json_skip_ws(&p);
+    if (json_expect(&p, '}') == 0) {
+        return -1; /* empty object */
+    }
+    for (;;) {
+        key = json_parse_string(&p);
+        if (key == NULL) {
+            return -1;
+        }
+        if (json_expect(&p, ':') != 0) {
+            free(key);
+            return -1;
+        }
+        if (strcmp(key, "algorithm") == 0) {
+            char *v = json_parse_string(&p);
+            if (v == NULL) {
+                free(key);
+                return -1;
+            }
+            snprintf(t->alg, sizeof(t->alg), "%s", v);
+            free(v);
+        } else if (strcmp(key, "leaf_count") == 0) {
+            if (parse_uint_value(&p, &t->leaf_count) != 0) {
+                free(key);
+                return -1;
+            }
+        } else if (strcmp(key, "root") == 0) {
+            char *v = json_parse_string(&p);
+            if (v == NULL) {
+                free(key);
+                return -1;
+            }
+            snprintf(t->root, sizeof(t->root), "%s", v);
+            free(v);
+        } else if (strcmp(key, "levels") == 0) {
+            if (json_expect(&p, '[') != 0) {
+                free(key);
+                return -1;
+            }
+            json_skip_ws(&p);
+            if (json_expect(&p, ']') != 0) {
+                for (;;) {
+                    TLevel *lv;
+                    if (t->nlevels >= 8) {
+                        free(key);
+                        return -1;
+                    }
+                    lv = &t->levels[t->nlevels++];
+                    if (json_expect(&p, '[') != 0) {
+                        free(key);
+                        return -1;
+                    }
+                    json_skip_ws(&p);
+                    if (json_expect(&p, ']') != 0) {
+                        for (;;) {
+                            TNode *nd;
+                            if (lv->n >= 16) {
+                                free(key);
+                                return -1;
+                            }
+                            nd = &lv->nodes[lv->n];
+                            if (json_expect(&p, '{') != 0) {
+                                free(key);
+                                return -1;
+                            }
+                            json_skip_ws(&p);
+                            if (json_expect(&p, '}') != 0) {
+                                for (;;) {
+                                    char *k2 = json_parse_string(&p);
+                                    int bad = 0;
+                                    if (k2 == NULL) {
+                                        free(key);
+                                        return -1;
+                                    }
+                                    if (json_expect(&p, ':') != 0) {
+                                        free(k2);
+                                        free(key);
+                                        return -1;
+                                    }
+                                    if (strcmp(k2, "hash") == 0) {
+                                        char *v = json_parse_string(&p);
+                                        if (v == NULL) {
+                                            bad = 1;
+                                        } else {
+                                            snprintf(nd->hash, sizeof(nd->hash),
+                                                     "%s", v);
+                                            free(v);
+                                        }
+                                    } else if (strcmp(k2, "label") == 0) {
+                                        char *v = json_parse_string(&p);
+                                        if (v == NULL) {
+                                            bad = 1;
+                                        } else {
+                                            snprintf(nd->label,
+                                                     sizeof(nd->label), "%s", v);
+                                            nd->has_label = 1;
+                                            free(v);
+                                        }
+                                    } else if (strcmp(k2, "promoted") == 0) {
+                                        bad = (parse_bool_value(&p, &nd->promoted) != 0);
+                                    } else {
+                                        json_skip_value(&p);
+                                        bad = (p.err != 0);
+                                    }
+                                    free(k2);
+                                    if (bad) {
+                                        free(key);
+                                        return -1;
+                                    }
+                                    json_skip_ws(&p);
+                                    if (json_expect(&p, ',') == 0) {
+                                        continue;
+                                    }
+                                    if (json_expect(&p, '}') == 0) {
+                                        break;
+                                    }
+                                    free(key);
+                                    return -1;
+                                }
+                            }
+                            lv->n++;
+                            json_skip_ws(&p);
+                            if (json_expect(&p, ',') == 0) {
+                                continue;
+                            }
+                            if (json_expect(&p, ']') == 0) {
+                                break;
+                            }
+                            free(key);
+                            return -1;
+                        }
+                    }
+                    json_skip_ws(&p);
+                    if (json_expect(&p, ',') == 0) {
+                        continue;
+                    }
+                    if (json_expect(&p, ']') == 0) {
+                        break;
+                    }
+                    free(key);
+                    return -1;
+                }
+            }
+        } else {
+            json_skip_value(&p);
+            if (p.err) {
+                free(key);
+                return -1;
+            }
+        }
+        free(key);
+        json_skip_ws(&p);
+        if (json_expect(&p, ',') == 0) {
+            continue;
+        }
+        if (json_expect(&p, '}') == 0) {
+            break;
+        }
+        return -1;
+    }
+    json_skip_ws(&p);
+    if (p.cur != p.end) {
+        return -1;
+    }
+    return 0;
+}
+
+/* verify.json */
+typedef struct {
+    int ok;
+    char root_expected[65];
+    char root_actual[65];
+    char modified[8][128];
+    size_t n_modified;
+    char missing[8][128];
+    size_t n_missing;
+    char added[8][128];
+    size_t n_added;
+    size_t changed[8];
+    size_t n_changed;
+} VerifyJson;
+
+static int parse_verify_json(const char *data, size_t len, VerifyJson *v)
+{
+    JsonParser p;
+    char *key;
+    memset(v, 0, sizeof(*v));
+    json_parser_init(&p, data, len);
+    if (json_expect(&p, '{') != 0) {
+        return -1;
+    }
+    json_skip_ws(&p);
+    if (json_expect(&p, '}') == 0) {
+        return -1;
+    }
+    for (;;) {
+        int bad = 0;
+        key = json_parse_string(&p);
+        if (key == NULL) {
+            return -1;
+        }
+        if (json_expect(&p, ':') != 0) {
+            free(key);
+            return -1;
+        }
+        if (strcmp(key, "ok") == 0) {
+            bad = (parse_bool_value(&p, &v->ok) != 0);
+        } else if (strcmp(key, "root_expected") == 0 ||
+                   strcmp(key, "root_actual") == 0) {
+            char *dst = (strcmp(key, "root_expected") == 0) ? v->root_expected
+                                                            : v->root_actual;
+            char *val = json_parse_string(&p);
+            if (val == NULL) {
+                bad = 1;
+            } else {
+                snprintf(dst, 65, "%s", val);
+                free(val);
+            }
+        } else if (strcmp(key, "modified") == 0) {
+            bad = (parse_str_array(&p, v->modified, 8, &v->n_modified) != 0);
+        } else if (strcmp(key, "missing") == 0) {
+            bad = (parse_str_array(&p, v->missing, 8, &v->n_missing) != 0);
+        } else if (strcmp(key, "added") == 0) {
+            bad = (parse_str_array(&p, v->added, 8, &v->n_added) != 0);
+        } else if (strcmp(key, "changed_leaves") == 0) {
+            bad = (parse_uint_array(&p, v->changed, 8, &v->n_changed) != 0);
+        } else {
+            json_skip_value(&p);
+            bad = (p.err != 0);
+        }
+        free(key);
+        if (bad) {
+            return -1;
+        }
+        json_skip_ws(&p);
+        if (json_expect(&p, ',') == 0) {
+            continue;
+        }
+        if (json_expect(&p, '}') == 0) {
+            break;
+        }
+        return -1;
+    }
+    json_skip_ws(&p);
+    if (p.cur != p.end) {
+        return -1;
+    }
+    return 0;
+}
+
+/* proof.json */
+typedef struct {
+    char file[128];
+    size_t leaf_index;
+    int valid;
+    char sibling[8][65];
+    int left[8];
+    size_t nsteps;
+} ProofJson;
+
+static int parse_proof_json(const char *data, size_t len, ProofJson *pf)
+{
+    JsonParser p;
+    char *key;
+    memset(pf, 0, sizeof(*pf));
+    json_parser_init(&p, data, len);
+    if (json_expect(&p, '{') != 0) {
+        return -1;
+    }
+    json_skip_ws(&p);
+    if (json_expect(&p, '}') == 0) {
+        return -1;
+    }
+    for (;;) {
+        int bad = 0;
+        key = json_parse_string(&p);
+        if (key == NULL) {
+            return -1;
+        }
+        if (json_expect(&p, ':') != 0) {
+            free(key);
+            return -1;
+        }
+        if (strcmp(key, "file") == 0) {
+            char *val = json_parse_string(&p);
+            if (val == NULL) {
+                bad = 1;
+            } else {
+                snprintf(pf->file, sizeof(pf->file), "%s", val);
+                free(val);
+            }
+        } else if (strcmp(key, "leaf_index") == 0) {
+            bad = (parse_uint_value(&p, &pf->leaf_index) != 0);
+        } else if (strcmp(key, "valid") == 0) {
+            bad = (parse_bool_value(&p, &pf->valid) != 0);
+        } else if (strcmp(key, "steps") == 0) {
+            if (json_expect(&p, '[') != 0) {
+                free(key);
+                return -1;
+            }
+            json_skip_ws(&p);
+            if (json_expect(&p, ']') != 0) {
+                for (;;) {
+                    if (pf->nsteps >= 8) {
+                        free(key);
+                        return -1;
+                    }
+                    if (json_expect(&p, '{') != 0) {
+                        free(key);
+                        return -1;
+                    }
+                    json_skip_ws(&p);
+                    if (json_expect(&p, '}') != 0) {
+                        for (;;) {
+                            char *k2 = json_parse_string(&p);
+                            int bad2 = 0;
+                            if (k2 == NULL) {
+                                free(key);
+                                return -1;
+                            }
+                            if (json_expect(&p, ':') != 0) {
+                                free(k2);
+                                free(key);
+                                return -1;
+                            }
+                            if (strcmp(k2, "sibling") == 0) {
+                                char *val = json_parse_string(&p);
+                                if (val == NULL) {
+                                    bad2 = 1;
+                                } else {
+                                    snprintf(pf->sibling[pf->nsteps], 65, "%s", val);
+                                    free(val);
+                                }
+                            } else if (strcmp(k2, "sibling_is_left") == 0) {
+                                bad2 = (parse_bool_value(
+                                            &p, &pf->left[pf->nsteps]) != 0);
+                            } else {
+                                json_skip_value(&p);
+                                bad2 = (p.err != 0);
+                            }
+                            free(k2);
+                            if (bad2) {
+                                free(key);
+                                return -1;
+                            }
+                            json_skip_ws(&p);
+                            if (json_expect(&p, ',') == 0) {
+                                continue;
+                            }
+                            if (json_expect(&p, '}') == 0) {
+                                break;
+                            }
+                            free(key);
+                            return -1;
+                        }
+                    }
+                    pf->nsteps++;
+                    json_skip_ws(&p);
+                    if (json_expect(&p, ',') == 0) {
+                        continue;
+                    }
+                    if (json_expect(&p, ']') == 0) {
+                        break;
+                    }
+                    free(key);
+                    return -1;
+                }
+            }
+        } else {
+            json_skip_value(&p);
+            bad = (p.err != 0);
+        }
+        free(key);
+        if (bad) {
+            return -1;
+        }
+        json_skip_ws(&p);
+        if (json_expect(&p, ',') == 0) {
+            continue;
+        }
+        if (json_expect(&p, '}') == 0) {
+            break;
+        }
+        return -1;
+    }
+    json_skip_ws(&p);
+    if (p.cur != p.end) {
+        return -1;
+    }
+    return 0;
 }
 
 static void cleanup_tmp(void)
@@ -622,6 +1179,220 @@ int main(void)
         remove("t_ver_tmp/bb.txt");
         remove("t_ver_tmp/d.txt");
         RMDIR(VER);
+    }
+
+    /* --- CLI JSON round-trip: run mtguard, parse its output --- */
+    {
+#ifdef _WIN32
+        const char *MTGUARD = "build\\mtguard.exe";
+#else
+        const char *MTGUARD = "./build/mtguard";
+#endif
+        const char *CLI = "t_cli_tmp";
+        Manifest cm;
+        char roothex[65];
+        char cmd[512];
+        char *data;
+        size_t len;
+        int rc;
+
+        MKDIR("t_cli_out");
+        MKDIR(CLI);
+        MKDIR("t_cli_tmp/sub");
+        write_file("t_cli_tmp/a.txt", "alpha", 5);
+        write_file("t_cli_tmp/b.txt", "bravo", 5);
+        write_file("t_cli_tmp/c.txt", "charlie", 7);
+        write_file("t_cli_tmp/d.txt", "delta", 5);
+        write_file("t_cli_tmp/sub/e.txt", "echo", 4);
+
+        check(manifest_build(CLI, &cm) == 0 && cm.count == 5,
+              "cli setup: manifest of 5 files");
+        hex_of(&cm.root, roothex);
+
+        /* build --tree */
+        sprintf(cmd, "%s build %s -o t_cli_out/manifest.json --tree t_cli_out/tree.json",
+                MTGUARD, CLI);
+        rc = system(cmd);
+        check(rc == 0, "mtguard build exits 0");
+
+        /* parse tree.json and hand-check the 5-leaf shape (5,3,2,1;
+         * promoted at level1 idx2 and level2 idx1) */
+        {
+            TreeJson t;
+            data = read_file_all("t_cli_out/tree.json", &len);
+            check(data != NULL, "read tree.json");
+            if (data != NULL) {
+                check(parse_tree_json(data, len, &t) == 0, "tree.json parses");
+                check(strcmp(t.alg, "sha256") == 0, "tree.json algorithm");
+                check(t.leaf_count == 5, "tree.json leaf_count == 5");
+                check(strcmp(t.root, roothex) == 0, "tree.json root == manifest root");
+                check(t.nlevels == 4, "tree.json has 4 levels");
+                if (t.nlevels == 4) {
+                    char exphex[65];
+                    int ok_sizes = t.levels[0].n == 5 && t.levels[1].n == 3 &&
+                                   t.levels[2].n == 2 && t.levels[3].n == 1;
+                    int ok_labels = 1, ok_hashes = 1, ok_prom = 1;
+                    size_t i2, l2;
+                    check(ok_sizes, "tree.json level sizes 5,3,2,1");
+                    for (i2 = 0; i2 < 5; i2++) {
+                        Hash leafh;
+                        if (!t.levels[0].nodes[i2].has_label ||
+                            strcmp(t.levels[0].nodes[i2].label, cm.files[i2].path) != 0) {
+                            ok_labels = 0;
+                        }
+                        /* Level-0 nodes are merkle leaf hashes:
+                         * SHA-256(0x00 || path || 0x00 || file hash). */
+                        leaf_hash_of_path(cm.files[i2].path, &cm.files[i2].hash,
+                                          &leafh);
+                        hex_of(&leafh, exphex);
+                        if (strcmp(t.levels[0].nodes[i2].hash, exphex) != 0) {
+                            ok_hashes = 0;
+                        }
+                    }
+                    check(ok_labels, "tree.json leaf labels match manifest paths");
+                    check(ok_hashes, "tree.json leaf hashes match contract leaf rule");
+                    for (l2 = 0; l2 < t.nlevels; l2++) {
+                        for (i2 = 0; i2 < t.levels[l2].n; i2++) {
+                            int expect_prom =
+                                (l2 == 1 && i2 == 2) || (l2 == 2 && i2 == 1);
+                            if (t.levels[l2].nodes[i2].promoted != expect_prom) {
+                                ok_prom = 0;
+                            }
+                            if (l2 != 0 && t.levels[l2].nodes[i2].has_label) {
+                                ok_prom = 0; /* labels only on leaves */
+                            }
+                        }
+                    }
+                    check(ok_prom, "tree.json promoted flags == {(1,2),(2,1)}, labels only on leaves");
+                }
+            }
+            free(data);
+        }
+
+        /* verify clean */
+        sprintf(cmd, "%s verify %s t_cli_out/manifest.json --json t_cli_out/verify.json",
+                MTGUARD, CLI);
+        rc = system(cmd);
+        check(rc == 0, "mtguard verify clean exits 0");
+        {
+            VerifyJson v;
+            data = read_file_all("t_cli_out/verify.json", &len);
+            check(data != NULL && parse_verify_json(data, len, &v) == 0,
+                  "verify.json (clean) parses");
+            if (data != NULL) {
+                check(v.ok == 1 && v.n_modified == 0 && v.n_missing == 0 &&
+                          v.n_added == 0 && v.n_changed == 0,
+                      "verify.json (clean) ok, lists empty");
+                check(strcmp(v.root_expected, roothex) == 0 &&
+                          strcmp(v.root_actual, roothex) == 0,
+                      "verify.json (clean) roots match");
+            }
+            free(data);
+        }
+
+        /* verify after modification */
+        write_file("t_cli_tmp/b.txt", "BRAVO", 5);
+        sprintf(cmd, "%s verify %s t_cli_out/manifest.json --json t_cli_out/verify.json",
+                MTGUARD, CLI);
+        rc = system(cmd);
+        check(rc == 1, "mtguard verify after edit exits 1");
+        {
+            VerifyJson v;
+            data = read_file_all("t_cli_out/verify.json", &len);
+            check(data != NULL && parse_verify_json(data, len, &v) == 0,
+                  "verify.json (tampered) parses");
+            if (data != NULL) {
+                check(v.ok == 0, "verify.json (tampered) ok == false");
+                check(v.n_modified == 1 && strcmp(v.modified[0], "b.txt") == 0,
+                      "verify.json (tampered) modified == [b.txt]");
+                check(v.n_missing == 0 && v.n_added == 0,
+                      "verify.json (tampered) no missing/added");
+                check(v.n_changed == 1 && v.changed[0] == 1,
+                      "verify.json (tampered) changed_leaves == [1]");
+                check(strcmp(v.root_expected, roothex) == 0 &&
+                          strcmp(v.root_actual, roothex) != 0,
+                      "verify.json (tampered) expected/actual roots differ");
+            }
+            free(data);
+        }
+
+        /* proof for a good file */
+        sprintf(cmd, "%s proof %s t_cli_out/manifest.json a.txt --json t_cli_out/proof.json",
+                MTGUARD, CLI);
+        rc = system(cmd);
+        check(rc == 0, "mtguard proof good file exits 0");
+        {
+            ProofJson pf;
+            data = read_file_all("t_cli_out/proof.json", &len);
+            check(data != NULL && parse_proof_json(data, len, &pf) == 0,
+                  "proof.json (good) parses");
+            if (data != NULL) {
+                int hex_ok = 1;
+                size_t s;
+                check(strcmp(pf.file, "a.txt") == 0, "proof.json file == a.txt");
+                check(pf.leaf_index == 0, "proof.json leaf_index == 0");
+                check(pf.valid == 1, "proof.json valid == true");
+                check(pf.nsteps == 3, "proof.json has 3 steps (5-leaf tree)");
+                for (s = 0; s < pf.nsteps; s++) {
+                    if (strlen(pf.sibling[s]) != 64 || pf.left[s] != 0) {
+                        hex_ok = 0;
+                    }
+                }
+                check(hex_ok, "proof.json steps: 64-hex siblings, sibling_is_left false");
+            }
+            free(data);
+        }
+
+        /* proof for a modified file */
+        sprintf(cmd, "%s proof %s t_cli_out/manifest.json b.txt --json t_cli_out/proof.json",
+                MTGUARD, CLI);
+        rc = system(cmd);
+        check(rc == 1, "mtguard proof modified file exits 1");
+        {
+            ProofJson pf;
+            data = read_file_all("t_cli_out/proof.json", &len);
+            check(data != NULL && parse_proof_json(data, len, &pf) == 0,
+                  "proof.json (modified) parses");
+            if (data != NULL) {
+                check(pf.valid == 0 && pf.leaf_index == 1 &&
+                          strcmp(pf.file, "b.txt") == 0,
+                      "proof.json (modified) valid == false, leaf 1");
+            }
+            free(data);
+        }
+
+        /* proof for a missing file */
+        remove("t_cli_tmp/c.txt");
+        sprintf(cmd, "%s proof %s t_cli_out/manifest.json c.txt --json t_cli_out/proof.json",
+                MTGUARD, CLI);
+        rc = system(cmd);
+        check(rc == 1, "mtguard proof missing file exits 1");
+        {
+            ProofJson pf;
+            data = read_file_all("t_cli_out/proof.json", &len);
+            check(data != NULL && parse_proof_json(data, len, &pf) == 0,
+                  "proof.json (missing) parses");
+            if (data != NULL) {
+                check(pf.valid == 0 && pf.leaf_index == 2,
+                      "proof.json (missing) valid == false, leaf 2");
+            }
+            free(data);
+        }
+
+        manifest_free(&cm);
+        /* cleanup */
+        remove("t_cli_tmp/a.txt");
+        remove("t_cli_tmp/b.txt");
+        remove("t_cli_tmp/c.txt");
+        remove("t_cli_tmp/d.txt");
+        remove("t_cli_tmp/sub/e.txt");
+        RMDIR("t_cli_tmp/sub");
+        RMDIR(CLI);
+        remove("t_cli_out/manifest.json");
+        remove("t_cli_out/tree.json");
+        remove("t_cli_out/verify.json");
+        remove("t_cli_out/proof.json");
+        RMDIR("t_cli_out");
     }
 
     cleanup_tmp();
