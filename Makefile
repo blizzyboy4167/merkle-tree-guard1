@@ -1,44 +1,53 @@
-CFLAGS = -std=c99 -Wall -Wextra -Wpedantic
+# Merkle Tree Guard - core + integrity (sha256, merkle, integrity)
+#
+# Portable GNU-make syntax; works as mingw32-make on Windows.
+#   make            - build the object files
+#   make test       - build and run the test programs
+#   make clean      - remove objects and test binaries
+#
+# CFLAGS can be overridden on the command line, e.g.:
+#   make test CFLAGS="-std=c99 -Wall -Wextra -Wpedantic -g -fsanitize=address,undefined"
 
-SRC_DIR = src
-TEST_DIR = tests
-OBJ_DIR = build
+CC       = gcc
+CFLAGS  ?= -std=c99 -Wall -Wextra -Wpedantic
+CPPFLAGS = -Isrc
 
-SHA256_OBJ = $(OBJ_DIR)/sha256.o
-MERKLE_OBJ = $(OBJ_DIR)/merkle.o
-
-TEST_SHA256 = $(OBJ_DIR)/test_sha256
-TEST_MERKLE = $(OBJ_DIR)/test_merkle
+OBJS    = sha256.o merkle.o integrity.o json.o
+TESTS   = test_sha256.exe test_merkle.exe test_integrity.exe
+MTGUARD = build/mtguard.exe
 
 .PHONY: all test clean
 
-all: $(SHA256_OBJ) $(MERKLE_OBJ)
+all: $(OBJS) $(MTGUARD)
 
-test: $(TEST_SHA256) $(TEST_MERKLE)
-	@echo "=== Running SHA-256 tests ==="
-	@./$(TEST_SHA256)
-	@echo ""
-	@echo "=== Running Merkle tests ==="
-	@./$(TEST_MERKLE)
+build:
+	mkdir -p build
 
-$(OBJ_DIR):
-	@mkdir -p $(OBJ_DIR)
+$(MTGUARD): src/main.c $(OBJS) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OBJS) src/main.c -o $(MTGUARD)
 
-$(SHA256_OBJ): $(SRC_DIR)/sha256.c $(SRC_DIR)/sha256.h | $(OBJ_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+sha256.o: src/sha256.c src/sha256.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/sha256.c -o sha256.o
 
-$(MERKLE_OBJ): $(SRC_DIR)/merkle.c $(SRC_DIR)/merkle.h $(SRC_DIR)/sha256.h | $(OBJ_DIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+merkle.o: src/merkle.c src/merkle.h src/sha256.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/merkle.c -o merkle.o
 
-$(TEST_SHA256): $(TEST_DIR)/test_sha256.c $(SHA256_OBJ) | $(OBJ_DIR)
-	$(CC) $(CFLAGS) -o $@ $< $(SHA256_OBJ)
+json.o: src/json.c src/json.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/json.c -o json.o
 
-$(TEST_MERKLE): $(TEST_DIR)/test_merkle.c $(MERKLE_OBJ) $(SHA256_OBJ) | $(OBJ_DIR)
-	$(CC) $(CFLAGS) -o $@ $< $(MERKLE_OBJ) $(SHA256_OBJ)
+integrity.o: src/integrity.c src/integrity.h src/json.h src/merkle.h src/sha256.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/integrity.c -o integrity.o
+
+# test depends on clean+all so an overridden CFLAGS always recompiles,
+# and so the mtguard binary exists for the CLI tests.
+test: clean all
+	$(CC) $(CPPFLAGS) $(CFLAGS) src/sha256.c tests/test_sha256.c -o test_sha256.exe
+	$(CC) $(CPPFLAGS) $(CFLAGS) src/sha256.c src/merkle.c tests/test_merkle.c -o test_merkle.exe
+	$(CC) $(CPPFLAGS) $(CFLAGS) src/sha256.c src/merkle.c src/integrity.c src/json.c tests/test_integrity.c -o test_integrity.exe
+	./test_sha256.exe
+	./test_merkle.exe
+	./test_integrity.exe
 
 clean:
-	rm -rf $(OBJ_DIR)
-
-# Sanitizer build
-sanitizer: CFLAGS += -g -fsanitize=address,undefined
-sanitizer: clean test
+	rm -f $(OBJS) $(TESTS)
+	rm -rf build

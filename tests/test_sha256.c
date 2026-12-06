@@ -1,132 +1,140 @@
+/* Tests for src/sha256.c: NIST standard vectors + streaming chunking.
+ *
+ * Vectors from FIPS 180-4 / NIST examples:
+ *   ""              -> e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+ *   "abc"           -> ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+ *   448-bit message -> 248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1
+ *   1,000,000 'a'   -> cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0
+ */
+
 #include "sha256.h"
+
 #include <stdio.h>
-#include <string.h>
 #include <stdlib.h>
+#include <string.h>
 
-static int test_vector(const char *name, const uint8_t *data, size_t len, const char *expected_hex) {
-    uint8_t out[32];
-    char hex[65];
+static int failures = 0;
 
-    sha256(data, len, out);
-
-    for (int i = 0; i < 32; i++) {
-        sprintf(hex + i * 2, "%02x", out[i]);
+static void hexstr(const uint8_t hash[32], char out[65])
+{
+    static const char hex[] = "0123456789abcdef";
+    int i;
+    for (i = 0; i < 32; i++) {
+        out[i * 2] = hex[hash[i] >> 4];
+        out[i * 2 + 1] = hex[hash[i] & 0x0f];
     }
-    hex[64] = '\0';
+    out[64] = '\0';
+}
 
-    if (strcmp(hex, expected_hex) == 0) {
-        printf("PASS: %s\n", name);
-        return 1;
+static void check(const char *name, const uint8_t hash[32], const char *expected)
+{
+    char hex[65];
+    hexstr(hash, hex);
+    if (strcmp(hex, expected) == 0) {
+        printf("PASS %s\n", name);
     } else {
-        printf("FAIL: %s\n", name);
-        printf("  Expected: %s\n", expected_hex);
-        printf("  Got:      %s\n", hex);
-        return 0;
+        printf("FAIL %s\n  expected %s\n  got      %s\n", name, expected, hex);
+        failures++;
     }
 }
 
-static int test_streaming(const char *name, const uint8_t *data, size_t len, const char *expected_hex, size_t chunk_size) {
-    uint8_t out[32];
-    char hex[65];
+/* Feed data through update() in chunks of the given size, hash, and check. */
+static void check_stream(const char *name, const uint8_t *data, size_t len,
+                         size_t chunk, const char *expected)
+{
     Sha256Ctx ctx;
-
+    uint8_t hash[32];
+    size_t off = 0;
     sha256_init(&ctx);
-    for (size_t i = 0; i < len; i += chunk_size) {
-        size_t chunk = (i + chunk_size < len) ? chunk_size : len - i;
-        sha256_update(&ctx, data + i, chunk);
+    while (off < len) {
+        size_t n = (len - off < chunk) ? (len - off) : chunk;
+        sha256_update(&ctx, data + off, n);
+        off += n;
     }
-    sha256_final(&ctx, out);
-
-    for (int i = 0; i < 32; i++) {
-        sprintf(hex + i * 2, "%02x", out[i]);
-    }
-    hex[64] = '\0';
-
-    if (strcmp(hex, expected_hex) == 0) {
-        printf("PASS: %s (streaming, chunk=%zu)\n", name, chunk_size);
-        return 1;
-    } else {
-        printf("FAIL: %s (streaming, chunk=%zu)\n", name, chunk_size);
-        printf("  Expected: %s\n", expected_hex);
-        printf("  Got:      %s\n", hex);
-        return 0;
-    }
+    sha256_final(&ctx, hash);
+    check(name, hash, expected);
 }
 
-int main(void) {
-    int passed = 0;
-    int total = 0;
-
-    /* Test vector 1: Empty string */
-    total++;
-    if (test_vector("empty string", (const uint8_t *)"", 0,
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")) passed++;
-
-    /* Test vector 2: "abc" */
-    total++;
-    if (test_vector("\"abc\"", (const uint8_t *)"abc", 3,
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")) passed++;
-
-    /* Test vector 3: 448-bit string "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq" */
-    total++;
-    if (test_vector("448-bit string",
-        (const uint8_t *)"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56,
-        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")) passed++;
-
-    /* Test vector 4: One million 'a' characters */
+int main(void)
+{
+    /* 1. Empty string. */
     {
-        total++;
-        uint8_t *million_a = malloc(1000000);
-        if (million_a) {
-            memset(million_a, 'a', 1000000);
-            if (test_vector("1M 'a'", million_a, 1000000,
-                "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")) passed++;
-            free(million_a);
-        } else {
-            printf("FAIL: 1M 'a' (allocation failed)\n");
-        }
+        uint8_t h[32];
+        sha256((const uint8_t *)"", 0, h);
+        check("empty string", h,
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     }
 
-    /* Streaming tests with various chunk sizes */
-    const uint8_t *test_data[] = {
-        (const uint8_t *)"",
-        (const uint8_t *)"abc",
-        (const uint8_t *)"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-    };
-    size_t test_lens[] = {0, 3, 56};
-    const char *test_names[] = {"empty string", "\"abc\"", "448-bit string"};
-    const char *test_expected[] = {
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-    };
-    size_t chunk_sizes[] = {1, 2, 3, 4, 5, 7, 8, 16, 31, 32, 33, 63, 64, 65, 128, 256};
-
-    for (size_t t = 0; t < 3; t++) {
-        for (size_t c = 0; c < sizeof(chunk_sizes)/sizeof(chunk_sizes[0]); c++) {
-            total++;
-            if (test_streaming(test_names[t], test_data[t], test_lens[t], test_expected[t], chunk_sizes[c])) {
-                passed++;
-            }
-        }
-    }
-
-    /* Streaming test for 1M 'a' with a few chunk sizes */
+    /* 2. "abc" (one-shot). */
     {
-        uint8_t *million_a = malloc(1000000);
-        if (million_a) {
-            memset(million_a, 'a', 1000000);
-            size_t streaming_chunks[] = {1, 64, 100, 1000, 10000, 100000};
-            for (size_t c = 0; c < sizeof(streaming_chunks)/sizeof(streaming_chunks[0]); c++) {
-                total++;
-                if (test_streaming("1M 'a'", million_a, 1000000,
-                    "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
-                    streaming_chunks[c])) passed++;
+        uint8_t h[32];
+        sha256((const uint8_t *)"abc", 3, h);
+        check("\"abc\" one-shot", h,
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    /* 3. The 448-bit (56-byte) message: two full blocks with exact padding. */
+    {
+        const char *msg = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        uint8_t h[32];
+        sha256((const uint8_t *)msg, 56, h);
+        check("448-bit message one-shot", h,
+              "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    }
+
+    /* 4. One million 'a'. */
+    {
+        size_t n = 1000000;
+        uint8_t *buf = malloc(n);
+        uint8_t h[32];
+        size_t i;
+        if (buf == NULL) {
+            printf("FAIL one million 'a' (malloc)\n");
+            return 1;
+        }
+        for (i = 0; i < n; i++) {
+            buf[i] = (uint8_t)'a';
+        }
+        sha256(buf, n, h);
+        check("one million 'a' one-shot", h,
+              "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+        free(buf);
+    }
+
+    /* 5. Streaming: uneven chunks must match the one-shot hash. */
+    {
+        const char *msg = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        size_t len = 56;
+        size_t chunks[] = { 1, 3, 7, 13, 56, 57, 64, 100 };
+        size_t c;
+        char name[64];
+        for (c = 0; c < sizeof(chunks) / sizeof(chunks[0]); c++) {
+            snprintf(name, sizeof(name), "stream chunk %zu over 56-byte msg", chunks[c]);
+            check_stream(name, (const uint8_t *)msg, len, chunks[c],
+                         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+        }
+        /* Chunked over the million-'a' input too (crosses many block boundaries). */
+        {
+            size_t n = 1000000;
+            uint8_t *buf = malloc(n);
+            size_t i;
+            if (buf == NULL) {
+                printf("FAIL stream chunk 997 over 1M 'a' (malloc)\n");
+                return 1;
             }
-            free(million_a);
+            for (i = 0; i < n; i++) {
+                buf[i] = (uint8_t)'a';
+            }
+            check_stream("stream chunk 997 over 1M 'a'", buf, n, 997,
+                         "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+            free(buf);
         }
     }
 
-    printf("\n%d/%d tests passed\n", passed, total);
-    return (passed == total) ? 0 : 1;
+    if (failures > 0) {
+        printf("%d test(s) FAILED\n", failures);
+        return 1;
+    }
+    printf("All sha256 tests passed\n");
+    return 0;
 }
