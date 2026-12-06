@@ -1,8 +1,8 @@
-# Merkle Tree Guard - core (sha256 + merkle)
+# Merkle Tree Guard - core + integrity (sha256, merkle, integrity)
 #
 # Portable GNU-make syntax; works as mingw32-make on Windows.
-#   make            - build the core object files
-#   make test       - build and run both test programs
+#   make            - build the object files
+#   make test       - build and run the test programs
 #   make clean      - remove objects and test binaries
 #
 # CFLAGS can be overridden on the command line, e.g.:
@@ -12,8 +12,8 @@ CC       = gcc
 CFLAGS  ?= -std=c99 -Wall -Wextra -Wpedantic
 CPPFLAGS = -Isrc
 
-OBJS    = sha256.o merkle.o
-TESTS   = test_sha256.exe test_merkle.exe
+OBJS    = sha256.o merkle.o integrity.o
+TESTS   = test_sha256.exe test_merkle.exe test_integrity.exe
 
 .PHONY: all test clean
 
@@ -25,14 +25,19 @@ sha256.o: src/sha256.c src/sha256.h
 merkle.o: src/merkle.c src/merkle.h src/sha256.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/merkle.c -o merkle.o
 
+integrity.o: src/integrity.c src/integrity.h src/merkle.h src/sha256.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/integrity.c -o integrity.o
+
 # test depends on clean so that an overridden CFLAGS (e.g. adding
 # sanitizers) always triggers a full recompile instead of reusing
 # objects built with different flags.
 test: clean
 	$(CC) $(CPPFLAGS) $(CFLAGS) src/sha256.c tests/test_sha256.c -o test_sha256.exe
 	$(CC) $(CPPFLAGS) $(CFLAGS) src/sha256.c src/merkle.c tests/test_merkle.c -o test_merkle.exe
+	$(CC) $(CPPFLAGS) $(CFLAGS) src/sha256.c src/merkle.c src/integrity.c tests/test_integrity.c -o test_integrity.exe
 	./test_sha256.exe
 	./test_merkle.exe
+	./test_integrity.exe
 
 clean:
 	rm -f $(OBJS) $(TESTS)
