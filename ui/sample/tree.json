@@ -1,0 +1,55 @@
+{
+  "algorithm": "sha256",
+  "leaf_count": 5,
+  "root": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+  "levels": [
+    [
+      {
+        "hash": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "label": "a.txt"
+      },
+      {
+        "hash": "b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1",
+        "label": "b.txt"
+      },
+      {
+        "hash": "c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2",
+        "label": "c.txt"
+      },
+      {
+        "hash": "d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3",
+        "label": "d.txt"
+      },
+      {
+        "hash": "e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4",
+        "label": "e.txt"
+      }
+    ],
+    [
+      {
+        "hash": "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
+      },
+      {
+        "hash": "223344556677889900aabbccddeeff11223344556677889900aabbccddeeff11"
+      },
+      {
+        "hash": "e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4",
+        "promoted": true
+      }
+    ],
+    [
+      {
+        "hash": "3344556677889900aabbccddeeff11223344556677889900aabbccddeeff1122"
+      },
+      {
+        "hash": "e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4",
+        "promoted": true
+      }
+    ],
+    [
+      {
+        "hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+      }
+    ]
+  ]
+}
