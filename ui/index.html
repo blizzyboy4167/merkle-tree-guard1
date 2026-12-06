@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>Merkle Tree Guard — 3D Visualiser</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three.module.js",
+        "three/addons/": "./vendor/addons/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="scene-container" aria-label="3D Merkle tree canvas"></div>
+
+  <!-- Visible drag-and-drop highlight across the whole scene -->
+  <div id="drop-overlay" class="drop-overlay hidden" aria-hidden="true">
+    <div class="drop-card">
+      <div class="drop-title">Drop JSON file to load</div>
+      <div class="drop-sub">Accepts tree.json, verify.json, or proof.json</div>
+    </div>
+  </div>
+
+  <!-- Compact toolbar -->
+  <header class="overlay hud-top-left">
+    <div class="title-row">
+      <h1>Merkle Tree Guard</h1>
+    </div>
+
+    <div class="controls-row toolbar-row" role="group" aria-label="Load files">
+      <button id="load-sample-btn" type="button" class="btn btn-primary">Load sample</button>
+      <label for="file-tree-input" class="btn btn-secondary" tabindex="0">tree.json</label>
+      <input id="file-tree-input" type="file" accept=".json,application/json" hidden>
+      <label for="file-verify-input" class="btn btn-secondary" tabindex="0">verify.json</label>
+      <input id="file-verify-input" type="file" accept=".json,application/json" hidden>
+      <label for="file-proof-input" class="btn btn-secondary" tabindex="0">proof.json</label>
+      <input id="file-proof-input" type="file" accept=".json,application/json" hidden>
+    </div>
+
+    <div class="controls-row toolbar-row" role="group" aria-label="Scene controls">
+      <button id="reset-cam-btn" type="button" class="btn btn-ghost" title="Reset camera (R)">Fit</button>
+      <button id="clear-btn" type="button" class="btn btn-ghost" title="Return to empty state">Clear</button>
+      <button id="reduce-motion-btn" type="button" class="btn btn-ghost" aria-pressed="false" title="Toggle reduced motion">Reduce motion</button>
+      <button id="theme-toggle-btn" type="button" class="btn btn-ghost" aria-pressed="false" title="Toggle light/dark overlays">Light UI</button>
+    </div>
+
+    <p id="status-text" class="status-text" role="status"></p>
+  </header>
+
+  <div id="root-hash-bar" class="root-hash-bar hidden" role="group" aria-label="Loaded tree root hash">
+    <code id="root-hash-value"></code>
+    <button id="copy-root-hash-btn" type="button" class="btn btn-secondary root-hash-copy">Copy</button>
+  </div>
+
+  <!-- Floating Verify Banner (OK / TAMPERED + expected/actual roots) -->
+  <div id="verify-banner" class="overlay verify-banner hidden" aria-live="polite">
+    <span id="verify-badge" class="badge">OK</span>
+    <div class="verify-roots">
+      <span>Expected: <code id="verify-root-expected">-</code></span>
+      <span>Actual: <code id="verify-root-actual">-</code></span>
+    </div>
+    <button id="close-verify-banner-btn" type="button" class="btn-icon" aria-label="Dismiss verify banner">&times;</button>
+  </div>
+
+  <!-- Empty state CLI instructions centred lower below the 3D tree outline -->
+  <section id="empty-overlay" class="overlay empty-overlay" aria-live="polite">
+    <p class="empty-title">No tree loaded — run CLI or drop JSON</p>
+    <pre class="cli-block"><code>mtguard build &lt;dir&gt; -o manifest.json [--tree tree.json]
+mtguard verify &lt;dir&gt; manifest.json [--json verify.json]</code></pre>
+  </section>
+
+  <!-- Floating error notice (never alert()) -->
+  <div id="error-notice" class="overlay error-notice hidden" role="alert">
+    <span id="error-message" class="error-message"></span>
+    <button id="close-error-btn" type="button" class="btn-icon" aria-label="Dismiss error">&times;</button>
+  </div>
+
+  <!-- Bottom-left stack: collapsible Text Outline & collapsible Legend -->
+  <div class="bottom-left-stack">
+    <section id="a11y-panel" class="overlay collapsible-panel" aria-label="Text-only tree outline">
+      <button id="a11y-toggle-btn" type="button" class="collapse-toggle-btn" aria-expanded="false" aria-controls="a11y-content">
+        <span>Text Outline</span>
+        <span id="a11y-chevron" aria-hidden="true">+</span>
+      </button>
+      <div id="a11y-content" class="collapse-content hidden" role="region" aria-live="polite"></div>
+    </section>
+
+    <aside id="legend-panel" class="overlay collapsible-panel" aria-label="Node legend">
+      <button id="legend-toggle-btn" type="button" class="collapse-toggle-btn" aria-expanded="false" aria-controls="legend-content">
+        <span>Legend</span>
+        <span id="legend-chevron" aria-hidden="true">+</span>
+      </button>
+      <div id="legend-content" class="collapse-content hidden">
+        <ul class="legend-list">
+          <li><span class="swatch swatch-leaf">●</span> Leaf</li>
+          <li><span class="swatch swatch-internal">●</span> Internal</li>
+          <li><span class="swatch swatch-root">●</span> Root</li>
+          <li><span class="swatch swatch-promoted">◆</span> Promoted</li>
+          <li><span class="swatch swatch-tampered">⬡</span> Tampered</li>
+          <li><span class="swatch swatch-proof-leaf">◎</span> Proof Leaf</li>
+          <li><span class="swatch swatch-proof-path">◎</span> Proof Path</li>
+          <li><span class="swatch swatch-sibling">■</span> Sibling</li>
+        </ul>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Floating node inspector -->
+  <aside id="inspector-panel" class="overlay inspector-panel hidden" aria-live="polite">
+    <div class="inspector-header">
+      <span id="inspector-kind" class="badge">Node</span>
+      <button id="close-inspector-btn" type="button" class="btn-icon" aria-label="Close inspector">&times;</button>
+    </div>
+    <dl class="inspector-grid">
+      <dt>Level</dt>
+      <dd id="inspector-level">-</dd>
+      <dt>Index</dt>
+      <dd id="inspector-index">-</dd>
+      <dt id="inspector-label-key" class="hidden">File</dt>
+      <dd id="inspector-label" class="hidden">-</dd>
+      <dt>Promoted</dt>
+      <dd id="inspector-promoted">No</dd>
+      <dt>Hash</dt>
+      <dd class="hash-row">
+        <code id="inspector-hash" title="">-</code>
+        <button id="copy-hash-btn" type="button" class="btn btn-secondary btn-copy">Copy</button>
+      </dd>
+    </dl>
+  </aside>
+
+  <!-- Floating Verify Files Panel -->
+  <aside id="verify-panel" class="overlay detail-panel verify-panel hidden" aria-live="polite">
+    <div class="inspector-header">
+      <span class="panel-title">Verify Report</span>
+      <button id="close-verify-panel-btn" type="button" class="btn-icon" aria-label="Close verify panel">&times;</button>
+    </div>
+    <div id="verify-lists" class="detail-lists"></div>
+  </aside>
+
+  <!-- Floating Proof Steps Panel -->
+  <aside id="proof-panel" class="overlay detail-panel proof-panel hidden" aria-live="polite">
+    <div class="inspector-header">
+      <div class="proof-title-group">
+        <span class="panel-title">Inclusion Proof</span>
+        <span id="proof-badge" class="badge">VALID</span>
+      </div>
+      <button id="close-proof-panel-btn" type="button" class="btn-icon" aria-label="Close proof panel">&times;</button>
+    </div>
+    <p id="proof-target-meta" class="proof-meta"></p>
+    <ol id="proof-steps-list" class="proof-steps-list"></ol>
+  </aside>
+
+  <script>
+    if (window.location.protocol === 'file:') {
+      document.addEventListener('DOMContentLoaded', () => {
+        const button = document.getElementById('load-sample-btn');
+        const notice = document.getElementById('error-notice');
+        const message = document.getElementById('error-message');
+        button.addEventListener('click', () => {
+          message.textContent = 'Serve this folder from ui/ with `python -m http.server`, then open http://localhost:8000/.';
+          notice.classList.remove('hidden');
+        });
+      }, { once: true });
+    }
+  </script>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
