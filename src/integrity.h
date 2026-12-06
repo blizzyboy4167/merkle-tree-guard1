@@ -25,6 +25,17 @@ int hash_file(const char *path, Hash *out);
  * the empty-tree root SHA-256(""). */
 int manifest_build(const char *dir, Manifest *out);
 
+/* Write the manifest as manifest.json per CONTRACT.md (algorithm, root,
+ * files with path and hash as 64-char lowercase hex, paths JSON-escaped).
+ * Returns 0 on success, nonzero on failure. */
+int manifest_save(const Manifest *manifest, const char *file);
+
+/* Read and parse a manifest.json file. Requires "algorithm" == "sha256"
+ * and 64-char lowercase hex hashes; rejects malformed, truncated or empty
+ * input. On failure the manifest is left untouched. Returns 0 on
+ * success, nonzero on failure. */
+int manifest_load(const char *file, Manifest *out);
+
 void manifest_free(Manifest *manifest);
 
 #endif /* MTGUARD_INTEGRITY_H */

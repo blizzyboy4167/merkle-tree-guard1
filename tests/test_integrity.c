@@ -91,6 +91,16 @@ static void cleanup_tmp(void)
     remove("t_int_tmp/two/c.txt");
     remove("t_int_tmp/two/b.txt");
     remove("t_int_tmp/two/a.txt");
+    remove("t_int_tmp/m.json");
+    remove("t_int_tmp/m2.json");
+    remove("t_int_tmp/empty.json");
+    remove("t_int_tmp/trunc.json");
+    remove("t_int_tmp/nobrace.json");
+    remove("t_int_tmp/trail.json");
+    remove("t_int_tmp/alg.json");
+    remove("t_int_tmp/badhex.json");
+    remove("t_int_tmp/uphex.json");
+    remove("t_int_tmp/extra.json");
     RMDIR("t_int_tmp/a/.git");
     RMDIR("t_int_tmp/a");
     RMDIR("t_int_tmp/b/c");
@@ -259,6 +269,196 @@ int main(void)
               "manifest_build fails for missing dir");
         manifest_free(NULL); /* must not crash */
         check(1, "manifest_free(NULL) is safe");
+    }
+
+    /* --- manifest_save / manifest_load round-trip --- */
+    {
+        /* Hand-built manifest; the quote/backslash/space path cannot
+         * exist as a Windows filename, so it lives only in the struct. */
+        Manifest hm, lm;
+        static const char *paths[3] = {
+            "dir/sub file.txt",
+            "quo\"te\\back.txt",
+            "caf\xc3\xa9 sp ace.txt" /* UTF-8 bytes pass through */
+        };
+        size_t i, j;
+        memset(&hm, 0, sizeof(hm));
+        hm.count = 3;
+        hm.files = malloc(3 * sizeof(FileEntry));
+        if (hm.files == NULL) {
+            return 1;
+        }
+        for (i = 0; i < 3; i++) {
+            hm.files[i].path = malloc(strlen(paths[i]) + 1);
+            if (hm.files[i].path == NULL) {
+                return 1;
+            }
+            strcpy(hm.files[i].path, paths[i]);
+            for (j = 0; j < 32; j++) {
+                hm.files[i].hash.b[j] = (uint8_t)(i * 40 + j + 1);
+            }
+        }
+        for (j = 0; j < 32; j++) {
+            hm.root.b[j] = (uint8_t)(j * 2 + 1);
+        }
+
+        check(manifest_save(&hm, "t_int_tmp/m.json") == 0, "manifest_save round-trip src");
+        check(manifest_load("t_int_tmp/m.json", &lm) == 0, "manifest_load round-trip");
+        check(lm.count == 3, "round-trip count");
+        if (lm.count == 3) {
+            int same = 1;
+            for (i = 0; i < 3 && same; i++) {
+                if (strcmp(lm.files[i].path, hm.files[i].path) != 0 ||
+                    memcmp(lm.files[i].hash.b, hm.files[i].hash.b, 32) != 0) {
+                    same = 0;
+                }
+            }
+            check(same, "round-trip paths and hashes exact (quote, backslash, space, UTF-8)");
+            check(memcmp(lm.root.b, hm.root.b, 32) == 0, "round-trip root exact");
+        }
+        /* save(load(save)) must be byte-identical to the first file. */
+        {
+            int identical = 0;
+            if (manifest_save(&lm, "t_int_tmp/m2.json") == 0) {
+                FILE *fa = fopen("t_int_tmp/m.json", "rb");
+                FILE *fb = fopen("t_int_tmp/m2.json", "rb");
+                if (fa != NULL && fb != NULL) {
+                    char ba[4096], bb[4096];
+                    size_t na = fread(ba, 1, sizeof(ba), fa);
+                    size_t nb = fread(bb, 1, sizeof(bb), fb);
+                    identical = (na == nb && memcmp(ba, bb, na) == 0);
+                }
+                if (fa) fclose(fa);
+                if (fb) fclose(fb);
+            }
+            check(identical, "save(load(save)) is byte-identical");
+        }
+        manifest_free(&hm);
+        manifest_free(&lm);
+    }
+
+    /* --- load rejects corrupted / truncated / empty input --- */
+    {
+        size_t len = 0;
+        char *data = NULL;
+        {
+            FILE *f = fopen("t_int_tmp/m.json", "rb");
+            if (f != NULL) {
+                char buf[4096];
+                len = fread(buf, 1, sizeof(buf), f);
+                fclose(f);
+                data = malloc(len);
+                if (data == NULL) {
+                    return 1;
+                }
+                memcpy(data, buf, len);
+            }
+        }
+        check(data != NULL && len > 0, "read saved manifest for corruption tests");
+        if (data != NULL && len > 0) {
+            /* empty file */
+            write_file("t_int_tmp/empty.json", "", 0);
+            check(manifest_load("t_int_tmp/empty.json", &m) != 0,
+                  "load rejects empty file");
+
+            /* truncated at half */
+            write_file("t_int_tmp/trunc.json", data, len / 2);
+            check(manifest_load("t_int_tmp/trunc.json", &m) != 0,
+                  "load rejects truncated file");
+
+            /* missing final brace */
+            write_file("t_int_tmp/nobrace.json", data, len - 1);
+            check(manifest_load("t_int_tmp/nobrace.json", &m) != 0,
+                  "load rejects missing closing brace");
+
+            /* trailing garbage */
+            {
+                char *bad = malloc(len + 1);
+                if (bad != NULL) {
+                    memcpy(bad, data, len);
+                    bad[len] = 'x';
+                    write_file("t_int_tmp/trail.json", bad, len + 1);
+                    check(manifest_load("t_int_tmp/trail.json", &m) != 0,
+                          "load rejects trailing garbage");
+                    free(bad);
+                }
+            }
+
+            /* wrong algorithm */
+            {
+                char *bad = malloc(len + 1);
+                char *hit;
+                if (bad != NULL) {
+                    memcpy(bad, data, len + 1);
+                    hit = strstr(bad, "\"algorithm\":\"sha256\"");
+                    if (hit != NULL) {
+                        hit[14] = 'm'; /* "mha256" */
+                        write_file("t_int_tmp/alg.json", bad, len);
+                        check(manifest_load("t_int_tmp/alg.json", &m) != 0,
+                              "load rejects wrong algorithm");
+                    }
+                    free(bad);
+                }
+            }
+
+            /* non-hex character in a hash */
+            {
+                char *bad = malloc(len + 1);
+                char *hit;
+                if (bad != NULL) {
+                    memcpy(bad, data, len + 1);
+                    hit = strstr(bad, "\"hash\":\"");
+                    if (hit != NULL) {
+                        hit[8] = 'g';
+                        write_file("t_int_tmp/badhex.json", bad, len);
+                        check(manifest_load("t_int_tmp/badhex.json", &m) != 0,
+                              "load rejects non-hex hash");
+                    }
+                    free(bad);
+                }
+            }
+
+            /* uppercase hex rejected */
+            {
+                char *bad = malloc(len + 1);
+                char *hit;
+                if (bad != NULL) {
+                    memcpy(bad, data, len + 1);
+                    hit = strstr(bad, "\"hash\":\"");
+                    if (hit != NULL) {
+                        hit[8] = 'A';
+                        write_file("t_int_tmp/uphex.json", bad, len);
+                        check(manifest_load("t_int_tmp/uphex.json", &m) != 0,
+                              "load rejects uppercase hash");
+                    }
+                    free(bad);
+                }
+            }
+
+            /* unknown keys are tolerated */
+            {
+                char *ok;
+                size_t klen = strlen("{\"note\":12345,");
+                check(manifest_load("t_int_tmp/m.json", &m) == 0,
+                      "sanity: base manifest still loads");
+                manifest_free(&m);
+                ok = malloc(klen + len + 1);
+                if (ok != NULL) {
+                    memcpy(ok, "{\"note\":12345,", klen);
+                    memcpy(ok + klen, data + 1, len - 1); /* skip original '{' */
+                    write_file("t_int_tmp/extra.json", ok, klen + len - 1);
+                    check(manifest_load("t_int_tmp/extra.json", &m) == 0,
+                          "load tolerates unknown keys");
+                    manifest_free(&m);
+                    free(ok);
+                }
+            }
+
+            /* missing file */
+            check(manifest_load("t_int_tmp/no_such_manifest.json", &m) != 0,
+                  "load fails for missing file");
+        }
+        free(data);
     }
 
     cleanup_tmp();

@@ -12,7 +12,7 @@ CC       = gcc
 CFLAGS  ?= -std=c99 -Wall -Wextra -Wpedantic
 CPPFLAGS = -Isrc
 
-OBJS    = sha256.o merkle.o integrity.o
+OBJS    = sha256.o merkle.o integrity.o json.o
 TESTS   = test_sha256.exe test_merkle.exe test_integrity.exe
 
 .PHONY: all test clean
@@ -25,7 +25,10 @@ sha256.o: src/sha256.c src/sha256.h
 merkle.o: src/merkle.c src/merkle.h src/sha256.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/merkle.c -o merkle.o
 
-integrity.o: src/integrity.c src/integrity.h src/merkle.h src/sha256.h
+json.o: src/json.c src/json.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/json.c -o json.o
+
+integrity.o: src/integrity.c src/integrity.h src/json.h src/merkle.h src/sha256.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c src/integrity.c -o integrity.o
 
 # test depends on clean so that an overridden CFLAGS (e.g. adding
@@ -34,7 +37,7 @@ integrity.o: src/integrity.c src/integrity.h src/merkle.h src/sha256.h
 test: clean
 	$(CC) $(CPPFLAGS) $(CFLAGS) src/sha256.c tests/test_sha256.c -o test_sha256.exe
 	$(CC) $(CPPFLAGS) $(CFLAGS) src/sha256.c src/merkle.c tests/test_merkle.c -o test_merkle.exe
-	$(CC) $(CPPFLAGS) $(CFLAGS) src/sha256.c src/merkle.c src/integrity.c tests/test_integrity.c -o test_integrity.exe
+	$(CC) $(CPPFLAGS) $(CFLAGS) src/sha256.c src/merkle.c src/integrity.c src/json.c tests/test_integrity.c -o test_integrity.exe
 	./test_sha256.exe
 	./test_merkle.exe
 	./test_integrity.exe

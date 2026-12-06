@@ -10,6 +10,7 @@
  */
 
 #include "integrity.h"
+#include "json.h"
 #include "merkle.h"
 
 #include <dirent.h>
@@ -37,7 +38,7 @@ static char *path_join(const char *dir, const char *name)
     size_t dl = strlen(dir);
     size_t nl = strlen(name);
     /* +1 for '/', +1 for NUL. Trim a trailing '/' of dir, if any. */
-    size_t base = (dl > 0 && dir[dl - 1] == '/' || dl > 0 && dir[dl - 1] == '\\') ? dl - 1 : dl;
+    size_t base = ((dl > 0 && dir[dl - 1] == '/') || (dl > 0 && dir[dl - 1] == '\\')) ? dl - 1 : dl;
     char *p;
 
     if (base == 0) {
@@ -292,4 +293,396 @@ void manifest_free(Manifest *manifest)
     free(manifest->files);
     manifest->files = NULL;
     manifest->count = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* manifest_save / manifest_load                                       */
+/* ------------------------------------------------------------------ */
+
+/* 32 bytes -> 64 lowercase hex chars + NUL. */
+static void to_hex(const Hash *h, char out[65])
+{
+    static const char hexd[] = "0123456789abcdef";
+    int i;
+    for (i = 0; i < 32; i++) {
+        out[i * 2] = hexd[h->b[i] >> 4];
+        out[i * 2 + 1] = hexd[h->b[i] & 0x0f];
+    }
+    out[64] = '\0';
+}
+
+static int hex_val_c(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1; /* uppercase rejected: CONTRACT.md wants lowercase hex */
+}
+
+/* Exactly 64 lowercase hex chars -> Hash. Returns 0 on success. */
+static int from_hex(const char *s, Hash *out)
+{
+    int i;
+    for (i = 0; i < 32; i++) {
+        int hi = hex_val_c(s[i * 2]);
+        int lo = hex_val_c(s[i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            return -1;
+        }
+        out->b[i] = (uint8_t)((hi << 4) | lo);
+    }
+    if (s[64] != '\0') {
+        return -1; /* too long */
+    }
+    return 0;
+}
+
+int manifest_save(const Manifest *manifest, const char *file)
+{
+    JsonWriter w;
+    char *json = NULL;
+    FILE *f = NULL;
+    size_t i;
+    int rc = -1;
+
+    if (manifest == NULL || file == NULL) {
+        return -1;
+    }
+    json_writer_init(&w);
+
+    if (json_write_str(&w, "{\"algorithm\":\"sha256\",\"root\":\"") != 0) {
+        goto done;
+    }
+    {
+        char hex[65];
+        to_hex(&manifest->root, hex);
+        if (json_write_str(&w, hex) != 0) {
+            goto done;
+        }
+    }
+    if (json_write_str(&w, "\",\"files\":[") != 0) {
+        goto done;
+    }
+    for (i = 0; i < manifest->count; i++) {
+        char hex[65];
+        if (i > 0 && json_write_str(&w, ",") != 0) {
+            goto done;
+        }
+        if (json_write_str(&w, "{\"path\":") != 0 ||
+            json_write_escaped(&w, manifest->files[i].path) != 0 ||
+            json_write_str(&w, ",\"hash\":\"") != 0) {
+            goto done;
+        }
+        to_hex(&manifest->files[i].hash, hex);
+        if (json_write_str(&w, hex) != 0 ||
+            json_write_str(&w, "\"}") != 0) {
+            goto done;
+        }
+    }
+    if (json_write_str(&w, "]}") != 0) {
+        goto done;
+    }
+
+    json = json_writer_finish(&w);
+    if (json == NULL) {
+        goto done;
+    }
+
+    f = fopen(file, "wb");
+    if (f == NULL) {
+        goto done;
+    }
+    {
+        size_t n = strlen(json);
+        if (fwrite(json, 1, n, f) != n || ferror(f)) {
+            goto done;
+        }
+    }
+    if (fclose(f) != 0) {
+        f = NULL;
+        goto done;
+    }
+    f = NULL;
+    rc = 0;
+
+done:
+    if (f != NULL) {
+        fclose(f);
+    }
+    free(json);
+    json_writer_free(&w);
+    return rc;
+}
+
+/* Read a whole file into a NUL-terminated heap buffer. O(size). */
+static char *read_all(const char *path, size_t *out_len)
+{
+    FILE *f = fopen(path, "rb");
+    long sz;
+    char *buf;
+    size_t got;
+
+    if (f == NULL) {
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) < 0) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    buf = malloc((size_t)sz + 1);
+    if (buf == NULL) {
+        fclose(f);
+        return NULL;
+    }
+    got = fread(buf, 1, (size_t)sz, f);
+    if (got != (size_t)sz || ferror(f)) {
+        free(buf);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    buf[sz] = '\0';
+    *out_len = (size_t)sz;
+    return buf;
+}
+
+/* Growable FileEntry array used while parsing "files". */
+typedef struct {
+    FileEntry *files;
+    size_t count;
+    size_t cap;
+} FileVec;
+
+static int filevec_push(FileVec *v, char *path, const Hash *hash)
+{
+    if (v->count == v->cap) {
+        size_t ncap = (v->cap == 0) ? 16 : v->cap * 2;
+        FileEntry *nf = realloc(v->files, ncap * sizeof(FileEntry));
+        if (nf == NULL) {
+            return -1;
+        }
+        v->files = nf;
+        v->cap = ncap;
+    }
+    v->files[v->count].path = path;
+    v->files[v->count].hash = *hash;
+    v->count++;
+    return 0;
+}
+
+static void filevec_free(FileVec *v)
+{
+    size_t i;
+    for (i = 0; i < v->count; i++) {
+        free(v->files[i].path);
+    }
+    free(v->files);
+    v->files = NULL;
+    v->count = 0;
+    v->cap = 0;
+}
+
+/* Parse one file object: {"path": "...", "hash": "..."} (unknown keys
+ * skipped). On success *path_out is heap (owned by caller) and *hash_out
+ * is filled. Returns 0 or -1. */
+static int parse_file_entry(JsonParser *p, char **path_out, Hash *hash_out)
+{
+    char *path = NULL;
+    char *hashstr = NULL;
+    int rc = -1;
+
+    if (json_expect(p, '{') != 0) {
+        return -1;
+    }
+    json_skip_ws(p);
+    if (json_expect(p, '}') == 0) {
+        *path_out = NULL; /* empty object: missing required keys */
+        return -1;
+    }
+    for (;;) {
+        char *key = json_parse_string(p);
+        char *val;
+        if (key == NULL) {
+            goto done;
+        }
+        if (json_expect(p, ':') != 0) {
+            free(key);
+            goto done;
+        }
+        if (strcmp(key, "path") == 0) {
+            val = json_parse_string(p);
+            if (val == NULL) {
+                free(key);
+                goto done;
+            }
+            free(path);
+            path = val;
+        } else if (strcmp(key, "hash") == 0) {
+            val = json_parse_string(p);
+            if (val == NULL) {
+                free(key);
+                goto done;
+            }
+            free(hashstr);
+            hashstr = val;
+        } else {
+            json_skip_value(p);
+            if (p->err) {
+                free(key);
+                goto done;
+            }
+        }
+        free(key);
+        json_skip_ws(p);
+        if (json_expect(p, ',') == 0) {
+            continue;
+        }
+        if (json_expect(p, '}') == 0) {
+            break;
+        }
+        goto done; /* malformed object */
+    }
+
+    if (path == NULL || hashstr == NULL || from_hex(hashstr, hash_out) != 0) {
+        goto done;
+    }
+    *path_out = path;
+    path = NULL; /* ownership moved */
+    rc = 0;
+
+done:
+    free(path);
+    free(hashstr);
+    return rc;
+}
+
+int manifest_load(const char *file, Manifest *out)
+{
+    char *data = NULL;
+    size_t len = 0;
+    JsonParser p;
+    FileVec vec = { NULL, 0, 0 };
+    int have_algo = 0, have_root = 0, have_files = 0;
+    Manifest tmp;
+    int rc = -1;
+
+    if (file == NULL || out == NULL) {
+        return -1;
+    }
+    memset(&tmp, 0, sizeof(tmp));
+
+    data = read_all(file, &len);
+    if (data == NULL) {
+        return -1;
+    }
+    json_parser_init(&p, data, len);
+
+    if (json_expect(&p, '{') != 0) {
+        goto fail;
+    }
+    json_skip_ws(&p);
+    if (json_expect(&p, '}') == 0) {
+        goto fail; /* empty object: missing required keys */
+    }
+    for (;;) {
+        char *key = json_parse_string(&p);
+        int known = 0;
+        if (key == NULL) {
+            goto fail;
+        }
+        if (json_expect(&p, ':') != 0) {
+            free(key);
+            goto fail;
+        }
+        if (strcmp(key, "algorithm") == 0) {
+            char *v = json_parse_string(&p);
+            known = 1;
+            if (v == NULL || strcmp(v, "sha256") != 0) {
+                free(v);
+                free(key);
+                goto fail;
+            }
+            free(v);
+            have_algo = 1;
+        } else if (strcmp(key, "root") == 0) {
+            char *v = json_parse_string(&p);
+            known = 1;
+            if (v == NULL || from_hex(v, &tmp.root) != 0) {
+                free(v);
+                free(key);
+                goto fail;
+            }
+            free(v);
+            have_root = 1;
+        } else if (strcmp(key, "files") == 0) {
+            known = 1;
+            if (json_expect(&p, '[') != 0) {
+                free(key);
+                goto fail;
+            }
+            json_skip_ws(&p);
+            if (json_expect(&p, ']') != 0) {
+                /* non-empty array */
+                for (;;) {
+                    char *fpath = NULL;
+                    Hash fh;
+                    if (parse_file_entry(&p, &fpath, &fh) != 0) {
+                        free(key);
+                        goto fail;
+                    }
+                    if (filevec_push(&vec, fpath, &fh) != 0) {
+                        free(fpath);
+                        free(key);
+                        goto fail;
+                    }
+                    json_skip_ws(&p);
+                    if (json_expect(&p, ',') == 0) {
+                        continue;
+                    }
+                    if (json_expect(&p, ']') == 0) {
+                        break;
+                    }
+                    free(key);
+                    goto fail;
+                }
+            }
+            have_files = 1;
+        }
+        if (!known) {
+            json_skip_value(&p);
+            if (p.err) {
+                free(key);
+                goto fail;
+            }
+        }
+        free(key);
+        json_skip_ws(&p);
+        if (json_expect(&p, ',') == 0) {
+            continue;
+        }
+        if (json_expect(&p, '}') == 0) {
+            break;
+        }
+        goto fail;
+    }
+
+    json_skip_ws(&p);
+    if (p.cur != p.end) {
+        goto fail; /* trailing garbage */
+    }
+    if (!have_algo || !have_root || !have_files) {
+        goto fail; /* missing required keys */
+    }
+
+    tmp.count = vec.count;
+    tmp.files = vec.files;
+    vec.files = NULL; /* ownership moved */
+    vec.count = 0;
+    *out = tmp;
+    rc = 0;
+
+fail:
+    filevec_free(&vec);
+    free(data);
+    return rc;
 }
