@@ -10,7 +10,7 @@ A real session on a 5-file demo folder (`a.txt`, `b.txt`, `c.txt`, `e.txt`, `sub
 
 ![mtguard CLI session: build, verify clean, tamper, verify detects b.txt, proofs](docs/images/cli-demo.png)
 
-The Merkle tree behind that session, rendered from the exported `tree.json` (5 leaves → 3 → 2 → 1, with the odd last node promoted at two levels) and coloured the way the 3D visualiser colours it — `b.txt` is marked tampered from `verify_bad.json`:
+The 3D visualiser in action: the demo tree is loaded with `verify.json` on top of it — the tampered path is traced in red from the modified leaf to the root, the TAMPERED banner shows both roots, and the Verify Report panel lists the modified and missing files:
 
 ![Merkle tree of the demo folder](docs/images/merkle-tree.png)
 
